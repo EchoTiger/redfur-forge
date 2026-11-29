@@ -29,6 +29,20 @@ object FFmpegCommandBuilder {
     private val SILENCE_START_REGEX = Regex("""\[silencedetect\b[^\]]*]\s*silence_start:\s*([^\s|]+)""")
     private val SILENCE_END_REGEX = Regex("""\[silencedetect\b[^\]]*]\s*silence_end:\s*([^\s|]+)""")
     private val SILENCE_DURATION_REGEX = Regex("""silence_duration:\s*([^\s|]+)""")
+    private val FFMPEG_HEX_PTR_REGEX = Regex("""\s*@\s*0x[0-9a-fA-F]+""")
+    private val MULTI_SPACE_REGEX = Regex("""\s+""")
+    private val METADATA_KV_NOISE_REGEX = Regex(
+        """^(?:major_brand|minor_version|compatible_brands|handler_name|vendor_id|encoder|creation_time|com\.android\.|hw|lvmetainfo|aigc_info|bitrate|maxrate|te_is_reencode|cpb)\s*:""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ERROR_SIGNAL_REGEX = Regex(
+        """\b(error|failed|fatal|panic|invalid|cannot|could not|unable|no such|not found|different\s+\w+|mismatch|unrecognized|unknown\s+\w+|permission denied|no space|segmentation fault|killed|aborted|unsupported|incompatible|corrupt|broken pipe|overflow|out of memory|nothing was written|already exists)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val CASCADING_TEARDOWN_REGEX = Regex(
+        """^(?:conversion failed!?|\[[^\]]+]\s*(?:task finished with error code|terminating thread with return code|could not open encoder before eof|nothing was written into output file|error sending frames to consumers))""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun buildSilenceRemoveFilterExpr(
         silenceSpec: SilenceSkipSpec,
@@ -491,13 +505,11 @@ object FFmpegCommandBuilder {
                     }
                 }
                 VideoCodecChoice.H264 -> {
-                    val preset = when {
-                        passMode == EncodePassMode.PASS_1 -> "fast"
-                        passMode == EncodePassMode.PASS_2 -> "medium"
-                        else -> "veryfast"
-                    }
+                    // x264 requires identical preset & GOP structure across Pass 1 and Pass 2
+                    // (its default fastfirstpass speeds up Pass 1 without breaking weightp/bframes parity).
+                    val preset = if (passMode == EncodePassMode.SINGLE) "veryfast" else "medium"
                     args += listOf("-c:v", "libx264", "-preset", preset, "-pix_fmt", "yuv420p", "-x264-params", "aq-mode=3")
-                    if (passMode == EncodePassMode.PASS_2) {
+                    if (passMode != EncodePassMode.SINGLE) {
                         args += listOf("-g", "240")
                     }
                     if (passLogPrefix != null && passMode != EncodePassMode.SINGLE) {
@@ -506,7 +518,9 @@ object FFmpegCommandBuilder {
                     appendRateControlArgs(args, budgetPlan, crf, vp9Mode = false)
                 }
                 VideoCodecChoice.HEVC -> {
-                    val preset = if (passMode == EncodePassMode.PASS_2) "medium" else "fast"
+                    // Match Pass 1 and Pass 2 preset so x265 lookahead/B-frame stats align cleanly;
+                    // no-slow-firstpass=1 keeps Pass 1 fast without structural mismatch.
+                    val preset = if (passMode == EncodePassMode.SINGLE) "fast" else "medium"
                     val x265Params = mutableListOf("aq-mode=3")
                     if (passLogPrefix != null && passMode == EncodePassMode.PASS_1) {
                         x265Params += listOf("pass=1", "no-slow-firstpass=1", "stats=${passLogPrefix}_x265.log")
@@ -562,8 +576,8 @@ object FFmpegCommandBuilder {
                 afParts += jumpcutFilters.second
             }
             if (audioChoice == AudioCodecChoice.OPUS) {
-                // Resample to 48kHz with highpass via SoX so Opus accepts any phone/web input cleanly
-                afParts += listOf("aresample=48000:resampler=soxr", "highpass=f=35")
+                // Resample to 48kHz via FFmpeg swr + highpass (avoid libsoxr which SIGSEGVs on Android arm64 FFmpeg builds)
+                afParts += listOf("aresample=48000", "highpass=f=35")
             }
             if (silenceActiveOnVideoAudio && jumpcutFilters == null && !skipAudioFallbackSilenceRemove) {
                 afParts += buildSilenceRemoveFilterExpr(silenceSpec!!, preserveInputTimestamps = true)
@@ -669,7 +683,8 @@ object FFmpegCommandBuilder {
 
         val afParts = mutableListOf<String>()
         if (targetExt == "opus" || targetExt == "ogg") {
-            afParts += "aresample=48000:resampler=soxr"
+            // Use FFmpeg's built-in swr resampler (libsoxr SIGSEGVs at exit on bundled Android arm64 FFmpeg)
+            afParts += "aresample=48000"
         }
         if (silenceSpec != null && trim?.muteAudio != true && spec.convert?.audioCodec != AudioCodecChoice.MUTE) {
             afParts += buildSilenceRemoveFilterExpr(silenceSpec, preserveInputTimestamps = false)
@@ -728,6 +743,81 @@ object FFmpegCommandBuilder {
         spec.delivery.metadataTrack?.trim()?.takeIf { it.isNotEmpty() }?.let {
             args += listOf("-metadata", "track=$it")
         }
+    }
+
+    /**
+     * Extracts high-signal root-cause lines from FFmpeg stderr while skipping verbose container
+     * metadata headers (`Input #0`, `LvMetaInfo`, stream dumps, and encoder banner noise) so UI
+     * error cards display the actual reason an encode failed.
+     */
+    fun summarizeFailureStderr(lines: Collection<String>, maxChars: Int = 280): String {
+        val cleaned = lines.mapNotNull { raw ->
+            val compact = MULTI_SPACE_REGEX.replace(
+                FFMPEG_HEX_PTR_REGEX.replace(raw, ""),
+                " "
+            ).trim()
+            compact.takeIf { it.isNotEmpty() }
+        }
+        if (cleaned.isEmpty()) return ""
+
+        val nonNoise = cleaned.filterNot(::isPreambleOrStatsNoise)
+        val errorLines = nonNoise.filter { ERROR_SIGNAL_REGEX.containsMatchIn(it) }
+        val primaryErrors = errorLines.filterNot { CASCADING_TEARDOWN_REGEX.containsMatchIn(it) }
+
+        val chosen = when {
+            primaryErrors.isNotEmpty() -> primaryErrors.distinct().takeLast(3)
+            errorLines.isNotEmpty() -> errorLines.distinct().takeLast(3)
+            nonNoise.isNotEmpty() -> nonNoise.distinct().takeLast(3)
+            else -> cleaned.distinct().takeLast(3)
+        }
+
+        val joined = chosen.joinToString(" | ")
+        val safeMax = maxChars.coerceAtLeast(32)
+        return if (joined.length <= safeMax) {
+            joined
+        } else {
+            joined.take((safeMax - 3).coerceAtLeast(1)).trimEnd() + "..."
+        }
+    }
+
+    private fun isPreambleOrStatsNoise(line: String): Boolean {
+        val lower = line.lowercase(Locale.US)
+        if (lower.startsWith("input #") ||
+            lower.startsWith("output #") ||
+            lower.startsWith("metadata:") ||
+            lower.startsWith("duration:") ||
+            lower.startsWith("stream #") ||
+            lower.startsWith("stream mapping:") ||
+            lower.startsWith("side data:") ||
+            lower.startsWith("svt[info]:") ||
+            lower.startsWith("x265 [info]:") ||
+            lower.startsWith("frame=") ||
+            lower.startsWith("press [q]") ||
+            lower.startsWith("encoded ") ||
+            lower.startsWith("libav")
+        ) {
+            return true
+        }
+        if (METADATA_KV_NOISE_REGEX.containsMatchIn(line)) return true
+        return lower.contains("using cpu capabilities:") ||
+            lower.contains("qavg:") ||
+            lower.contains("starting second pass:") ||
+            lower.contains("weighted p-frames:") ||
+            lower.contains("consecutive b-frames:") ||
+            lower.contains("] kb/s:") ||
+            lower.contains("] profile ") ||
+            lower.contains("] frame i:") ||
+            lower.contains("] frame p:") ||
+            lower.contains("] frame b:") ||
+            lower.contains("] mb i ") ||
+            lower.contains("] mb p ") ||
+            lower.contains("] mb b ") ||
+            lower.contains("] coded y,") ||
+            lower.contains("] i16 v,h,") ||
+            lower.contains("] i4 v,h,") ||
+            lower.contains("] i8c dc,") ||
+            lower.contains("] ref p ") ||
+            lower.contains("] ref b ")
     }
 
     private fun formatSeconds(ms: Long): String {

@@ -934,11 +934,9 @@ class FFmpegCliEngine(
             coroutineContext.ensureActive()
             val exitCode = process.waitFor()
             if (exitCode != 0) {
-                val safeTail = CredentialRedactor.sanitizeDiagnostic(
-                    tailLines.joinToString("\n"),
-                    maxChars = 480
-                )
-                throw IOException("$label failed (exit=$exitCode):\n$safeTail")
+                val summary = FFmpegCommandBuilder.summarizeFailureStderr(tailLines, maxChars = 260)
+                val safeTail = CredentialRedactor.sanitizeDiagnostic(summary, maxChars = 280)
+                throw IOException("$label failed (exit=$exitCode): $safeTail")
             }
         } finally {
             cancelHandle.dispose()
@@ -1268,9 +1266,11 @@ class FFmpegCliEngine(
 
             val exitCode = process.waitFor()
             if (exitCode != 0) {
-                val tail = synchronized(errRingBuffer) { errRingBuffer.joinToString("\n") }
-                val safeTail = CredentialRedactor.sanitizeDiagnostic(tail, maxChars = 480)
-                throw IOException("FFmpeg failed (exit=$exitCode):\n$safeTail")
+                val summary = synchronized(errRingBuffer) {
+                    FFmpegCommandBuilder.summarizeFailureStderr(errRingBuffer, maxChars = 260)
+                }
+                val safeTail = CredentialRedactor.sanitizeDiagnostic(summary, maxChars = 280)
+                throw IOException("FFmpeg failed (exit=$exitCode): $safeTail")
             }
         } finally {
             cancelHandle.dispose()

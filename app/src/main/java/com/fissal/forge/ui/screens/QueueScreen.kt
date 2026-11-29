@@ -720,6 +720,19 @@ private fun PlaylistTrackJobRow(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        if (job.statusEnum == JobStatus.FAILED && !job.errorMessage.isNullOrBlank()) {
+                            var trackErrorExpanded by rememberSaveable(job.id, job.updatedAtMs) { mutableStateOf(false) }
+                            Text(
+                                text = job.errorMessage,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CoralError,
+                                maxLines = if (trackErrorExpanded) 10 else 2,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { trackErrorExpanded = !trackErrorExpanded }
+                            )
+                        }
                         if (shortTime.isNotBlank()) {
                             TimestampRow(label = "${taskStyle.label} • $shortTime")
                         }
@@ -924,12 +937,16 @@ private fun StandaloneJobCard(
             }
 
             if (job.statusEnum == JobStatus.FAILED && !job.errorMessage.isNullOrBlank()) {
+                var errorExpanded by rememberSaveable(job.id, job.updatedAtMs) { mutableStateOf(false) }
                 Text(
                     text = job.errorMessage,
                     style = MaterialTheme.typography.labelSmall,
                     color = CoralError,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    maxLines = if (errorExpanded) 12 else 3,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { errorExpanded = !errorExpanded }
                 )
             }
 

@@ -96,11 +96,12 @@ class FFmpegCommandBuilderTest {
         assertTrue(cmd.contains("libopus"))
         val afIdx = cmd.indexOf("-af")
         assertTrue(afIdx >= 0)
-        assertTrue(cmd[afIdx + 1].contains("aresample=48000:resampler=soxr"))
+        assertTrue(cmd[afIdx + 1].contains("aresample=48000"))
+        assertFalse(cmd[afIdx + 1].contains("resampler=soxr"))
     }
 
     @Test
-    fun twoPassHevcAndH264EmitPass1AndPass2Commands() {
+    fun twoPassHevcAndH264EmitMatchingPresetsAndPassCommands() {
         val specHevc = PipelineSpec(
             compress = com.fissal.forge.domain.model.CompressSpec(
                 mode = com.fissal.forge.domain.model.CompressMode.TARGET_BYTES,
@@ -120,9 +121,11 @@ class FFmpegCommandBuilderTest {
         )
         assertTrue(p1.contains("-an"))
         assertTrue(p1.contains("/dev/null"))
+        assertEquals("medium", p1[p1.indexOf("-preset") + 1])
+        assertEquals("medium", p2[p2.indexOf("-preset") + 1])
         val p1Idx = p1.indexOf("-x265-params")
         val p2Idx = p2.indexOf("-x265-params")
-        assertTrue(p1Idx >= 0 && p1[p1Idx + 1].contains("pass=1"))
+        assertTrue(p1Idx >= 0 && p1[p1Idx + 1].contains("pass=1") && p1[p1Idx + 1].contains("no-slow-firstpass=1"))
         assertTrue(p2Idx >= 0 && p2[p2Idx + 1].contains("pass=2"))
 
         val specH264 = PipelineSpec(
@@ -144,6 +147,11 @@ class FFmpegCommandBuilderTest {
         )
         assertTrue(h1.contains("-pass") && h1.contains("1"))
         assertTrue(h2.contains("-pass") && h2.contains("2"))
+        // x264 strictly requires matching preset & GOP between Pass 1 and Pass 2 (prevents weightp exit=187)
+        assertEquals("medium", h1[h1.indexOf("-preset") + 1])
+        assertEquals("medium", h2[h2.indexOf("-preset") + 1])
+        assertEquals("240", h1[h1.indexOf("-g") + 1])
+        assertEquals("240", h2[h2.indexOf("-g") + 1])
     }
 
     @Test
@@ -169,7 +177,8 @@ class FFmpegCommandBuilderTest {
         val afIdxTop = cmdTop.indexOf("-af")
         assertTrue(afIdxTop >= 0)
         val afTop = cmdTop[afIdxTop + 1]
-        assertTrue(afTop.contains("aresample=48000:resampler=soxr"))
+        assertTrue(afTop.contains("aresample=48000"))
+        assertFalse(afTop.contains("resampler=soxr"))
         assertTrue(
             afTop.contains("silenceremove=start_periods=1:start_threshold=-42dB:stop_periods=-1:stop_duration=0.750:stop_threshold=-42dB:window=0.02")
         )
@@ -565,6 +574,37 @@ class FFmpegCommandBuilderTest {
         assertTrue(cmd.contains("-c:a") && cmd.contains("copy"))
         assertTrue(cmd.contains("-map_metadata") && cmd.contains("-1"))
         assertFalse(cmd.contains("libmp3lame"))
+    }
+
+    @Test
+    fun summarizeFailureStderrPrioritizesRootCauseOverVerboseMetadataHeaders() {
+        val stderr = listOf(
+            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from '/data/user/0/com.fissal.forge/cache/job_work/abc/in/src.mp4':",
+            "  Metadata:",
+            "    major_brand     : isom",
+            "    LvMetaInfo      : " + "{\"data\":\"very_long_capcut_json\"}".repeat(20),
+            "  Duration: 00:00:45.70, start: 0.000000, bitrate: 9634 kb/s",
+            "  Stream #0:0[0x1](und): Video: h264 (High), yuv420p, 1440x1080, 30 fps",
+            "Stream mapping:",
+            "  Stream #0:0 -> #0:0 (h264 (native) -> h264 (libx264))",
+            "[libx264 @ 0xb400007049205e40] using cpu capabilities: ARMv8 NEON SVE SVE2",
+            "[libx264 @ 0xb400007049205e40] different weightp setting than first pass (2 vs 1)",
+            "[vost#0:0/libx264 @ 0xb4000070a920ca50] Error while opening encoder - maybe incorrect parameters.",
+            "[vf#0:0 @ 0xb4000071e92016f0] Error sending frames to consumers: Generic error in an external library",
+            "[vf#0:0 @ 0xb4000071e92016f0] Task finished with error code: -542398533 (Generic error in an external library)",
+            "[vost#0:0/libx264 @ 0xb4000070a920ca50] Could not open encoder before EOF",
+            "[out#0/mp4 @ 0xb4000071b9208fd0] Nothing was written into output file.",
+            "frame=    0 fps=0.0 q=0.0 Lsize=       0KiB time=N/A bitrate=N/A speed=N/A",
+            "[aac @ 0xb400007049205150] Qavg: 65536.000",
+            "Conversion failed!"
+        )
+
+        val summary = FFmpegCommandBuilder.summarizeFailureStderr(stderr, maxChars = 260)
+        assertTrue(summary.contains("[libx264] different weightp setting than first pass (2 vs 1)"))
+        assertTrue(summary.contains("[vost#0:0/libx264] Error while opening encoder"))
+        assertFalse(summary.contains("LvMetaInfo"))
+        assertFalse(summary.contains("0xb40000"))
+        assertTrue(summary.length <= 260)
     }
 
     private fun assertMetadataPresent(cmd: List<String>) {
