@@ -8,6 +8,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -130,14 +132,20 @@ fun SettingsScreen(
         }
     }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(VolcanicObsidian)
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .verticalScroll(rememberScrollState()),
+        contentAlignment = Alignment.TopCenter
     ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 840.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
         // 1. App Updates (GitHub Releases)
         SettingsDomainCard(
             title = "App Updates",
@@ -304,10 +312,16 @@ fun SettingsScreen(
                         OutlinedButton(
                             onClick = {
                                 val targetUrl = release?.htmlUrl?.ifBlank { null } ?: AppUpdateManager.RELEASES_WEB_URL
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
-                                }.onFailure {
-                                    Toast.makeText(context, "No browser app installed", Toast.LENGTH_SHORT).show()
+                                val parsed = runCatching { Uri.parse(targetUrl) }.getOrNull()
+                                val scheme = parsed?.scheme?.lowercase(Locale.US)
+                                if (parsed != null && (scheme == "http" || scheme == "https")) {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                                    }.onFailure {
+                                        Toast.makeText(context, "No browser app installed", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    Toast.makeText(context, "Blocked unsupported link scheme", Toast.LENGTH_SHORT).show()
                                 }
                             },
                             shape = RoundedCornerShape(10.dp),
@@ -721,6 +735,7 @@ fun SettingsScreen(
         AboutWorkshopCard(
             capabilitySummary = deviceCapabilities.compactHardwareSummary()
         )
+        }
     }
 
     activeWebViewService?.let { service ->

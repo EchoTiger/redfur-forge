@@ -601,10 +601,16 @@ class MainActivity : ComponentActivity() {
                                     authCookiesPickerLauncher.launch(arrayOf("text/plain", "text/*", "*/*"))
                                 },
                                 onOpenExternalApp = { targetUrl ->
-                                    runCatching {
-                                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(targetUrl)))
-                                    }.onFailure {
-                                        Toast.makeText(this@MainActivity, "No app installed to open link", Toast.LENGTH_SHORT).show()
+                                    val parsed = runCatching { Uri.parse(targetUrl) }.getOrNull()
+                                    val scheme = parsed?.scheme?.lowercase(Locale.US)
+                                    if (parsed != null && (scheme == "http" || scheme == "https")) {
+                                        runCatching {
+                                            startActivity(Intent(Intent.ACTION_VIEW, parsed))
+                                        }.onFailure {
+                                            Toast.makeText(this@MainActivity, "No app installed to open link", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } else {
+                                        Toast.makeText(this@MainActivity, "Blocked unsupported link scheme", Toast.LENGTH_SHORT).show()
                                     }
                                 }
                             )

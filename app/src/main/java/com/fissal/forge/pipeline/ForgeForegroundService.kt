@@ -55,7 +55,8 @@ class ForgeForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        Log.w(TAG, "Foreground service timeout reached (type=$fgsType); stopping cleanly.")
+        Log.w(TAG, "Foreground service timeout reached (type=$fgsType); canceling active pipeline work and stopping cleanly.")
+        (application as? ForgeApplication)?.orchestrator?.cancelAll()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf(startId)
     }

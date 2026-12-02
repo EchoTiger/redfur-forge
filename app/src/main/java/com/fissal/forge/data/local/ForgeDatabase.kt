@@ -58,7 +58,7 @@ abstract class ForgeDatabase : RoomDatabase() {
                     "redfur_forge.db"
                 )
                     .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
-                    .fallbackToDestructiveMigration()
+                    .fallbackToDestructiveMigrationOnDowngrade()
                     .build()
                     .also { INSTANCE = it }
             }

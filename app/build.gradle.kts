@@ -3,8 +3,11 @@ import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.Properties
 import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
 import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.provider.Property
 import org.gradle.api.tasks.Input
@@ -51,9 +54,13 @@ abstract class SyncLatestYtDlpTask : DefaultTask() {
         }
 
         var cachedTag = metaProps.getProperty("tag").orEmpty().trim()
+        val cachedSha = metaProps.getProperty("sha256").orEmpty().trim().lowercase(Locale.US)
         val lastCheckedMs = metaProps.getProperty("checkedAtMs")?.toLongOrNull() ?: 0L
         val nowMs = System.currentTimeMillis()
-        val hasValidCachedBin = cachedBin.exists() && cachedBin.length() > MIN_YTDLP_BYTES && startsWithShebang(cachedBin)
+        val hasValidCachedBin = cachedBin.exists() &&
+            cachedBin.length() > MIN_YTDLP_BYTES &&
+            startsWithShebang(cachedBin) &&
+            (cachedSha.isEmpty() || computeSha256Hex(cachedBin) == cachedSha)
         val cacheFresh = hasValidCachedBin && cachedTag.isNotEmpty() && (nowMs - lastCheckedMs) in 0L..CACHE_TTL_MS
 
         if (!cacheFresh && !offlineMode.get()) {
@@ -64,18 +71,30 @@ abstract class SyncLatestYtDlpTask : DefaultTask() {
                 val latestTag = parsed?.get("tag_name")?.toString()?.trim().orEmpty()
                 if (latestTag.isNotEmpty()) {
                     if (latestTag != cachedTag || !hasValidCachedBin) {
-                        val downloadUrl = findYtDlpDownloadUrl(parsed)
+                        val downloadUrl = findAssetDownloadUrl(parsed, "yt-dlp")
                             ?: "https://github.com/yt-dlp/yt-dlp/releases/download/$latestTag/yt-dlp"
+                        val sumsUrl = findAssetDownloadUrl(parsed, "SHA2-256SUMS")
+                            ?: "https://github.com/yt-dlp/yt-dlp/releases/download/$latestTag/SHA2-256SUMS"
+                        val sumsText = fetchText(sumsUrl, acceptHeader = "text/plain, */*")
+                        val expectedSha = parseExpectedSha256(sumsText, "yt-dlp")
+                            ?: error("Official SHA2-256SUMS for yt-dlp $latestTag did not contain a valid sha256 entry for 'yt-dlp'")
+
                         val tmpFile = File(cache, "yt-dlp.tmp")
                         downloadFile(downloadUrl, tmpFile)
-                        if (tmpFile.length() > MIN_YTDLP_BYTES && startsWithShebang(tmpFile)) {
+                        val actualSha = computeSha256Hex(tmpFile)
+                        val shaMatches = MessageDigest.isEqual(
+                            actualSha.toByteArray(Charsets.UTF_8),
+                            expectedSha.lowercase(Locale.US).toByteArray(Charsets.UTF_8)
+                        )
+                        if (shaMatches && tmpFile.length() > MIN_YTDLP_BYTES && startsWithShebang(tmpFile)) {
                             tmpFile.copyTo(cachedBin, overwrite = true)
                             tmpFile.delete()
                             cachedTag = latestTag
-                            logger.lifecycle("[RedfurForge] Bundling yt-dlp $latestTag (${cachedBin.length()} bytes)")
+                            metaProps.setProperty("sha256", actualSha)
+                            logger.lifecycle("[RedfurForge] Bundling verified yt-dlp $latestTag (${cachedBin.length()} bytes, sha256=$actualSha)")
                         } else {
                             tmpFile.delete()
-                            logger.warn("[RedfurForge] Downloaded yt-dlp asset failed validation; keeping fallback.")
+                            error("Downloaded yt-dlp $latestTag failed SHA-256 verification (expected=$expectedSha, actual=$actualSha)")
                         }
                     } else {
                         logger.lifecycle("[RedfurForge] Bundled yt-dlp $cachedTag is already up to date.")
@@ -100,23 +119,55 @@ abstract class SyncLatestYtDlpTask : DefaultTask() {
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun findYtDlpDownloadUrl(releaseMap: Map<String, Any?>?): String? {
+    private fun findAssetDownloadUrl(releaseMap: Map<String, Any?>?, assetName: String): String? {
         val assets = releaseMap?.get("assets") as? List<Map<String, Any?>> ?: return null
         val match = assets.firstOrNull { asset ->
-            asset["name"]?.toString()?.equals("yt-dlp", ignoreCase = false) == true
+            asset["name"]?.toString()?.equals(assetName, ignoreCase = false) == true
         }
         return match?.get("browser_download_url")?.toString()?.takeIf { it.isNotBlank() }
     }
 
-    private fun fetchText(url: String): String {
+    private fun parseExpectedSha256(sumsText: String, targetName: String): String? {
+        val hexRegex = Regex("^[0-9a-fA-F]{64}$")
+        for (rawLine in sumsText.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("#")) continue
+            val parts = line.split(Regex("\\s+"), limit = 2)
+            if (parts.size == 2) {
+                val hash = parts[0].trim()
+                val fileName = parts[1].trim().removePrefix("*").removePrefix("./")
+                if (fileName == targetName && hexRegex.matches(hash)) {
+                    return hash.lowercase(Locale.US)
+                }
+            }
+        }
+        return null
+    }
+
+    private fun computeSha256Hex(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(32 * 1024)
+        file.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                md.update(buf, 0, read)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    private fun fetchText(url: String, acceptHeader: String = "application/vnd.github+json"): String {
         val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 8000
             readTimeout = 15000
             instanceFollowRedirects = true
             setRequestProperty("User-Agent", "redfur-forge-gradle")
-            setRequestProperty("Accept", "application/vnd.github+json")
-            githubToken()?.let { token ->
-                setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Accept", acceptHeader)
+            if (url.contains("api.github.com", ignoreCase = true)) {
+                githubToken()?.let { token ->
+                    setRequestProperty("Authorization", "Bearer $token")
+                }
             }
         }
         return try {
@@ -230,10 +281,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = if (keystorePropsFile.exists()) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (keystorePropsFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
             }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
@@ -290,6 +339,29 @@ androidComponents {
             syncLatestYtDlp,
             SyncLatestYtDlpTask::outputResDir
         )
+    }
+}
+
+gradle.taskGraph.whenReady {
+    val isReleaseTask = allTasks.any { task ->
+        task.project == project && task.name.lowercase(Locale.ROOT).contains("release")
+    }
+    if (isReleaseTask) {
+        if (!keystorePropsFile.exists()) {
+            throw GradleException(
+                "Release build requires keystore.properties at ${keystorePropsFile.absolutePath}; " +
+                    "refusing to silently sign release artifacts with the debug keystore."
+            )
+        }
+        val requiredKeys = listOf("storeFile", "storePassword", "keyAlias", "keyPassword")
+        val missing = requiredKeys.filter { keystoreProps.getProperty(it).isNullOrBlank() }
+        if (missing.isNotEmpty()) {
+            throw GradleException("keystore.properties is missing required release signing keys: ${missing.joinToString(", ")}")
+        }
+        val ksFile = file(keystoreProps.getProperty("storeFile"))
+        if (!ksFile.exists()) {
+            throw GradleException("Release keystore file not found: ${ksFile.absolutePath}")
+        }
     }
 }
 

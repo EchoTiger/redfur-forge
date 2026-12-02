@@ -2,6 +2,8 @@ package com.fissal.forge.update
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInfo
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -116,10 +118,12 @@ class AppUpdateManager(private val appContext: Context) {
 
                 val safeName = sanitizeApkFileName(asset.name)
                 val cachedApk = File(updatesDir, safeName)
-                val hasExpectedSha = !release.expectedSha256.isNullOrBlank()
-                val cachedValid = cachedApk.exists() &&
+                val hasExpectedSha = AppReleaseComparator.isValidSha256Hex(release.expectedSha256)
+                val cachedValid = hasExpectedSha &&
+                    cachedApk.exists() &&
                     (asset.sizeBytes <= 0L || cachedApk.length() == asset.sizeBytes) &&
-                    verifySha256(cachedApk, release.expectedSha256)
+                    verifySha256(cachedApk, release.expectedSha256) &&
+                    verifyApkSigningCertificate(cachedApk)
 
                 if (cachedValid) {
                     _state.value = AppUpdateState(
@@ -288,14 +292,20 @@ class AppUpdateManager(private val appContext: Context) {
                 throw IOException("Incomplete download ($downloaded / ${asset.sizeBytes} bytes)")
             }
 
-            val expectedSha = release.expectedSha256
-            val shaVerified = !expectedSha.isNullOrBlank()
-            if (shaVerified) {
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-                    throw IOException("APK SHA-256 verification failed")
-                }
+            val expectedSha = release.expectedSha256?.trim()
+            if (!AppReleaseComparator.isValidSha256Hex(expectedSha)) {
+                throw IOException("Release is missing a required SHA-256 checksum; refusing unverified APK")
             }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            val normalizedExpected = expectedSha!!.lowercase(Locale.US)
+            if (!MessageDigest.isEqual(actualSha.toByteArray(Charsets.UTF_8), normalizedExpected.toByteArray(Charsets.UTF_8))) {
+                throw IOException("APK SHA-256 verification failed")
+            }
+
+            if (!verifyApkSigningCertificate(partFile)) {
+                throw IOException("APK signing certificate does not match installed app")
+            }
+            val shaVerified = true
 
             clearStaleApks(exceptName = targetName)
             if (finalFile.exists()) finalFile.delete()
@@ -370,6 +380,19 @@ class AppUpdateManager(private val appContext: Context) {
                 )
             }
             return InstallAction.MissingApk("Downloaded APK was cleared from cache — tap Update to re-download")
+        }
+
+        if (!verifyApkSigningCertificate(apkFile)) {
+            runCatching { apkFile.delete() }
+            _state.update {
+                it.copy(
+                    phase = AppUpdatePhase.ERROR,
+                    readyApkPath = null,
+                    isSha256Verified = false,
+                    errorMessage = "Update rejected: APK signing certificate does not match installed app"
+                )
+            }
+            return InstallAction.MissingApk("Update rejected: APK signing certificate does not match installed app")
         }
 
         if (!appContext.packageManager.canRequestPackageInstalls()) {
@@ -482,8 +505,9 @@ class AppUpdateManager(private val appContext: Context) {
         throw IOException("Too many redirects while fetching $urlString")
     }
 
-    private fun verifySha256(file: File, expectedHex: String?): Boolean {
-        if (expectedHex.isNullOrBlank()) return true
+    internal fun verifySha256(file: File, expectedHex: String?): Boolean {
+        if (!AppReleaseComparator.isValidSha256Hex(expectedHex)) return false
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return false
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(16 * 1024)
         file.inputStream().use { input ->
@@ -494,7 +518,58 @@ class AppUpdateManager(private val appContext: Context) {
             }
         }
         val actual = digest.digest().joinToString("") { "%02x".format(it) }
-        return actual.equals(expectedHex.lowercase(Locale.US), ignoreCase = true)
+        val expectedNormalized = expectedHex!!.trim().lowercase(Locale.US)
+        return MessageDigest.isEqual(
+            actual.toByteArray(Charsets.UTF_8),
+            expectedNormalized.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun verifyApkSigningCertificate(apkFile: File): Boolean {
+        if (!apkFile.exists() || !apkFile.isFile || apkFile.length() <= 0L) return false
+        return runCatching {
+            val pm = appContext.packageManager
+            val installedInfo: PackageInfo?
+            val archiveInfo: PackageInfo?
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val flags = PackageManager.PackageInfoFlags.of(PackageManager.GET_SIGNING_CERTIFICATES.toLong())
+                installedInfo = pm.getPackageInfo(appContext.packageName, flags)
+                archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, flags)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                installedInfo = pm.getPackageInfo(appContext.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+                archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, PackageManager.GET_SIGNING_CERTIFICATES)
+            } else {
+                @Suppress("DEPRECATION")
+                val legacyFlags = PackageManager.GET_SIGNATURES
+                installedInfo = pm.getPackageInfo(appContext.packageName, legacyFlags)
+                archiveInfo = pm.getPackageArchiveInfo(apkFile.absolutePath, legacyFlags)
+            }
+            if (installedInfo == null || archiveInfo == null) return@runCatching false
+            if (archiveInfo.packageName != appContext.packageName) return@runCatching false
+
+            val installedDigests = extractSigningCertDigests(installedInfo)
+            val archiveDigests = extractSigningCertDigests(archiveInfo)
+            installedDigests.isNotEmpty() && archiveDigests.isNotEmpty() && installedDigests == archiveDigests
+        }.getOrDefault(false)
+    }
+
+    private fun extractSigningCertDigests(packageInfo: PackageInfo): Set<String> {
+        val signatures = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val signingInfo = packageInfo.signingInfo ?: return emptySet()
+            signingInfo.apkContentsSigners?.takeIf { it.isNotEmpty() }
+                ?: signingInfo.signingCertificateHistory
+        } else {
+            @Suppress("DEPRECATION")
+            packageInfo.signatures
+        } ?: return emptySet()
+
+        val md = MessageDigest.getInstance("SHA-256")
+        return signatures.mapNotNull { sig ->
+            sig?.toByteArray()?.let { bytes ->
+                md.reset()
+                md.digest(bytes).joinToString("") { "%02x".format(it) }
+            }
+        }.toSet()
     }
 
     private fun sanitizeApkFileName(raw: String): String {

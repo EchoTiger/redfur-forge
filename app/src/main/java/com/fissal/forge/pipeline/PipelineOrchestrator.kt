@@ -869,9 +869,11 @@ class PipelineOrchestrator(
         activeCoroutines.remove(jobId)?.cancel()
         activeChapterGroups.values.forEach { it.trackedJobIds.remove(jobId) }
         val job = jobDao.getById(jobId)
+        val outputFileName = job?.outputPath?.let { File(it).name }
         job?.outputPath?.let { runCatching { File(it).delete() } }
         runCatching { jobExportDir(jobId).deleteRecursively() }
         runCatching { File(jobsWorkRoot, jobId).deleteRecursively() }
+        runCatching { clipboardExportManager.removeStagedFilesForJob(jobId, outputFileName) }
         jobDao.deleteById(jobId)
         refreshMetrics()
     }
@@ -916,9 +918,11 @@ class PipelineOrchestrator(
         val groupJobs = jobDao.getByGroupId(groupId)
         for (job in groupJobs) {
             activeCoroutines.remove(job.id)?.cancel()
+            val outputFileName = job.outputPath?.let { File(it).name }
             job.outputPath?.let { runCatching { File(it).delete() } }
             runCatching { jobExportDir(job.id).deleteRecursively() }
             runCatching { File(jobsWorkRoot, job.id).deleteRecursively() }
+            runCatching { clipboardExportManager.removeStagedFilesForJob(job.id, outputFileName) }
         }
         pendingGroupCleanups[groupId]?.let { cleanup ->
             runCatching { cleanup.await() }
@@ -1005,6 +1009,9 @@ class PipelineOrchestrator(
                 file.deleteRecursively()
             }
         }
+        val keptJobIds = activeJobs.map { it.id }.toSet()
+        val keptOutputNames = activeJobs.mapNotNull { it.outputPath?.let { path -> File(path).name } }.toSet()
+        runCatching { clipboardExportManager.pruneOrphanedStagedFiles(keptJobIds, keptOutputNames) }
     }
 
     suspend fun copyCompletedJobToClipboard(jobId: String): Boolean {
@@ -1012,7 +1019,7 @@ class PipelineOrchestrator(
         val path = job.outputPath ?: return false
         val file = File(path)
         if (!file.exists()) return false
-        clipboardExportManager.copyFileToClipboard(file, file.name)
+        clipboardExportManager.copyFileToClipboard(file, file.name, jobId = jobId)
         return true
     }
 
@@ -1360,7 +1367,7 @@ class PipelineOrchestrator(
                     finalMime = saved.mimeType
                 }
                 if (effectiveSpec.delivery.copyToClipboard) {
-                    val clipUri = clipboardExportManager.copyFileToClipboard(exportedCopy, exportedCopy.name)
+                    val clipUri = clipboardExportManager.copyFileToClipboard(exportedCopy, exportedCopy.name, jobId = entity.id)
                     if (finalUri == null) finalUri = clipUri
                 }
                 if (finalUri == null) {
@@ -1697,7 +1704,7 @@ class PipelineOrchestrator(
 
         val deliverable = lastDeliverable ?: throw IOException("No deliverable produced")
         if (spec.delivery.copyToClipboard) {
-            val clipUri = clipboardExportManager.copyFileToClipboard(deliverable, deliverable.name)
+            val clipUri = clipboardExportManager.copyFileToClipboard(deliverable, deliverable.name, jobId = entity.id)
             if (lastSavedUri == null) lastSavedUri = clipUri
         } else if (lastSavedUri == null) {
             lastSavedUri = FileProvider.getUriForFile(
@@ -1782,7 +1789,7 @@ class PipelineOrchestrator(
             finalUri = mediaStoreExporter.exportToDevice(deliverable, deliverable.name).contentUri
         }
         if (spec.delivery.copyToClipboard) {
-            val clipUri = clipboardExportManager.copyFileToClipboard(deliverable, deliverable.name)
+            val clipUri = clipboardExportManager.copyFileToClipboard(deliverable, deliverable.name, jobId = entity.id)
             if (finalUri == null) finalUri = clipUri
         }
         if (finalUri == null) {
@@ -1964,7 +1971,7 @@ class PipelineOrchestrator(
         return deviceCapabilities.recommendedComputeSlots
     }
 
-    private fun sweepOrphanedCacheDirs() {
+    private suspend fun sweepOrphanedCacheDirs() {
         val activeKeys = HashSet<String>().apply {
             addAll(activeCoroutines.keys)
             addAll(activeChapterGroups.keys)
@@ -1980,6 +1987,10 @@ class PipelineOrchestrator(
                 runCatching { child.deleteRecursively() }
             }
         }
+        val persistedJobs = runCatching { jobDao.observeAllJobs().first() }.getOrDefault(emptyList())
+        val knownJobIds = persistedJobs.map { it.id }.toSet()
+        val knownOutputNames = persistedJobs.mapNotNull { it.outputPath?.let { p -> File(p).name } }.toSet()
+        runCatching { clipboardExportManager.pruneOrphanedStagedFiles(knownJobIds, knownOutputNames) }
     }
 
     private fun enforceScratchStoragePreflight(

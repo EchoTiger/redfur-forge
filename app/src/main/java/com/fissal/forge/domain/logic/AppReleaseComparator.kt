@@ -39,6 +39,11 @@ object AppReleaseComparator {
     }
 
     private val SHA256_REGEX = Regex("""\b([0-9a-fA-F]{64})\b""")
+    private val SHA256_EXACT_REGEX = Regex("""^[0-9a-fA-F]{64}$""")
+
+    fun isValidSha256Hex(hex: String?): Boolean {
+        return !hex.isNullOrBlank() && SHA256_EXACT_REGEX.matches(hex.trim())
+    }
 
     fun normalizeVersion(raw: String): String {
         return raw.trim().removePrefix("v").removePrefix("V").trim()

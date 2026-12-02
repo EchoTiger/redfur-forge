@@ -36,6 +36,9 @@ class MediaProbeEngine(
 ) {
 
     suspend fun probeUri(uri: Uri): MediaProbeResult = withContext(Dispatchers.IO) {
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            resolveSafeExternalFile(uri)
+        }
         val displayName = resolveDisplayName(uri)
         val mimeType = resolveMimeType(uri, displayName)
         val extension = displayName.substringAfterLast('.', "").lowercase(Locale.US)
@@ -89,9 +92,10 @@ class MediaProbeEngine(
     suspend fun stageUriToTempFile(uri: Uri, targetDir: File, prefix: String = "input"): File =
         withContext(Dispatchers.IO) {
             if (!targetDir.exists()) targetDir.mkdirs()
-            if (uri.scheme == "file" && uri.path != null) {
-                val direct = File(uri.path!!)
+            if (uri.scheme.equals("file", ignoreCase = true)) {
+                val direct = resolveSafeExternalFile(uri)
                 if (direct.exists() && direct.canRead()) return@withContext direct
+                throw IOException("File URI is not readable: $uri")
             }
 
             val displayName = resolveDisplayName(uri)
@@ -128,6 +132,31 @@ class MediaProbeEngine(
 
             stagedFile
         }
+
+    /**
+     * Resolves a `file://` URI to its canonical path and rejects any file located inside
+     * private app storage (`dataDir`, `filesDir`, `cacheDir`, or `codeCacheDir`) to prevent
+     * external intents or symlinks from probing or exfiltrating private app data.
+     */
+    private fun resolveSafeExternalFile(uri: Uri): File {
+        val rawPath = uri.path ?: throw SecurityException("Malformed file:// URI without path")
+        val canonical = File(rawPath).canonicalFile
+        val restrictedRoots = listOfNotNull(
+            appContext.dataDir,
+            appContext.filesDir,
+            appContext.cacheDir,
+            appContext.codeCacheDir
+        ).mapNotNull { runCatching { it.canonicalFile }.getOrNull() }
+
+        val canonicalPath = canonical.path
+        for (root in restrictedRoots) {
+            val rootPath = root.path
+            if (canonicalPath == rootPath || canonicalPath.startsWith("$rootPath${File.separator}")) {
+                throw SecurityException("Refusing access to private app storage path via file:// URI")
+            }
+        }
+        return canonical
+    }
 
     fun ensureStorageAvailable(dir: File, requiredBytes: Long) {
         if (!dir.exists()) dir.mkdirs()
@@ -241,8 +270,8 @@ class MediaProbeEngine(
         initialKind: MediaKind
     ): MediaProbeResult {
         // Fast metadata probe via MediaMetadataRetriever first; enrich via ffprobe if local or staged
-        if (uri.scheme == "file" && uri.path != null) {
-            val file = File(uri.path!!)
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            val file = resolveSafeExternalFile(uri)
             if (file.exists()) {
                 return probeLocalFileWithFfprobe(file, uri.toString(), displayName, mimeType, extension, initialKind)
             }
@@ -456,8 +485,8 @@ class MediaProbeEngine(
     }
 
     private fun resolveDisplayName(uri: Uri): String {
-        if (uri.scheme == "file") {
-            return File(uri.path ?: "media").name
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return resolveSafeExternalFile(uri).name
         }
         appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->
@@ -474,8 +503,8 @@ class MediaProbeEngine(
     }
 
     private fun resolveFileSize(uri: Uri): Long {
-        if (uri.scheme == "file" && uri.path != null) {
-            return File(uri.path!!).length()
+        if (uri.scheme.equals("file", ignoreCase = true)) {
+            return resolveSafeExternalFile(uri).length()
         }
         appContext.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)
             ?.use { cursor ->
