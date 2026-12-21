@@ -4,9 +4,12 @@ import com.fissal.forge.auth.CredentialRedactor
 import com.fissal.forge.data.local.RemoteForgeJobEntity
 import com.fissal.forge.relay.FissalForgeApiClient
 import com.fissal.forge.relay.ForgeBootstrapDto
+import com.fissal.forge.relay.ForgeProjectDetailDto
 import com.fissal.forge.relay.PairRedeemResponseDto
 import com.fissal.forge.relay.PolishPromptResponseDto
 import com.fissal.forge.relay.RelayAuthVault
+import com.fissal.forge.ui.screens.universe.derivePairPortalUrlForHost
+import com.fissal.forge.ui.screens.universe.htmlEscapeAttr
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -108,5 +111,50 @@ class FissalForgeRelayTest {
         val parsed = json.decodeFromString<PairRedeemResponseDto>(raw)
         assertFalse(parsed.ok)
         assertEquals("This pairing link has expired.", parsed.errorMessage())
+    }
+
+    @Test
+    fun parsePairingInputRejectsMissingTokenFragmentsAndInsecureDeepLinks() {
+        val tok = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+        assertEquals("", FissalForgeApiClient.parsePairingInput("https://ech-o.net/pair").second)
+        assertEquals("", FissalForgeApiClient.parsePairingInput("redfurforge://pair").second)
+        assertEquals(
+            tok,
+            FissalForgeApiClient.parsePairingInput("https://ech-o.net/pair/$tok/#frag").second
+        )
+        assertEquals(
+            "",
+            FissalForgeApiClient.parsePairingInput("redfurforge://pair?token=$tok&baseUrl=http%3A%2F%2Fevil.example.com").second
+        )
+        assertEquals(
+            "https://127.0.0.1:8092",
+            FissalForgeApiClient.parsePairingInput("redfurforge://pair?token=$tok&baseUrl=https%3A%2F%2F127.0.0.1%3A8092").first
+        )
+    }
+
+    @Test
+    fun projectDetailDtoParsesThreadsAndCoercesNullDefaults() {
+        val coerceJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
+        val raw = """
+            {
+              "ok": true,
+              "project": {"id": "p1", "name": "Test", "entity_count": 2, "shot_count": 1},
+              "entities": [],
+              "shots": [],
+              "threads": [{"id": "t1", "project_id": "p1", "title": "Main", "messages": [{"id": "m1", "role": "assistant", "content": "Hi"}]}]
+            }
+        """.trimIndent()
+        val detail = coerceJson.decodeFromString<ForgeProjectDetailDto>(raw)
+        assertTrue(detail.ok)
+        assertEquals(1, detail.threads.size)
+        assertEquals("t1", detail.threads[0].id)
+        assertEquals(1, detail.threads[0].messages.size)
+    }
+
+    @Test
+    fun derivePairPortalUrlAndHtmlEscapeDefendAgainstSpoofing() {
+        assertEquals("https://ech-o.net/pair?app=redfur-forge", derivePairPortalUrlForHost("https://forge.ech-o.net"))
+        assertEquals("https://evil-ech-o.net.attacker.com/pair?app=redfur-forge", derivePairPortalUrlForHost("https://evil-ech-o.net.attacker.com"))
+        assertEquals("&lt;script&gt;&quot;&#39;&amp;", htmlEscapeAttr("<script>\"'&"))
     }
 }

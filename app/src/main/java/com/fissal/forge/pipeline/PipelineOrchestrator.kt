@@ -1049,7 +1049,8 @@ class PipelineOrchestrator(
         listOf(
             File(appContext.cacheDir, "probe_staging"),
             File(appContext.cacheDir, "sample_preview"),
-            File(appContext.cacheDir, "sample_lab")
+            File(appContext.cacheDir, "sample_lab"),
+            File(appContext.cacheDir, "relay_handoff")
         ).forEach { dir ->
             cleared += directorySizeBytes(dir)
             dir.deleteRecursively()
@@ -1074,6 +1075,7 @@ class PipelineOrchestrator(
             directorySizeBytes(File(appContext.cacheDir, "probe_staging")) +
             directorySizeBytes(File(appContext.cacheDir, "sample_preview")) +
             directorySizeBytes(File(appContext.cacheDir, "sample_lab")) +
+            directorySizeBytes(File(appContext.cacheDir, "relay_handoff")) +
             directorySizeBytes(File(appContext.cacheDir, "updates")) +
             clipboardExportManager.clipboardCacheSizeBytes()
     }

@@ -139,6 +139,7 @@ data class ForgeProjectDetailDto(
     val entities: List<ForgeEntityDto> = emptyList(),
     val shots: List<ForgeShotDto> = emptyList(),
     @SerialName("render_jobs") val renderJobs: List<ForgeRenderJobDto> = emptyList(),
+    val threads: List<CopilotThreadDto> = emptyList(),
     val error: String? = null
 )
 

@@ -27,7 +27,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -116,6 +118,7 @@ import java.util.Locale
 class MainActivity : ComponentActivity() {
 
     private val viewModel: ForgeViewModel by viewModels()
+    private val pendingPairLinkState = mutableStateOf<Pair<String, String>?>(null)
 
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -597,7 +600,8 @@ class MainActivity : ComponentActivity() {
                                             assetFileUrl = viewModel::relayAssetFileUrl,
                                             onConnectPairingLink = viewModel::connectRelayViaPairingLink,
                                             onConnectPinLogin = viewModel::connectRelayViaPin,
-                                            onSyncNow = viewModel::syncUniverseNow,
+                                            onSyncNow = { viewModel.syncUniverseNow(probeRtx = true) },
+                                            onPollTick = { viewModel.syncUniverseNow(probeRtx = false) },
                                             onSelectProject = viewModel::selectUniverseProject,
                                             onCreateProject = viewModel::createUniverseProject,
                                             onCreateEntity = viewModel::createUniverseEntity,
@@ -609,6 +613,7 @@ class MainActivity : ComponentActivity() {
                                             onDismissPolish = viewModel::dismissPolishPreview,
                                             onSendDirectorMessage = viewModel::sendDirectorMessage,
                                             onExecuteCopilotPlan = viewModel::executeCopilotPlan,
+                                            onCancelCopilotPlan = viewModel::cancelCopilotPlan,
                                             onOpenRemoteAssetInLocalStudio = viewModel::openRemoteAssetInLocalStudio,
                                             onCancelRemoteJob = viewModel::cancelRemoteForgeJob
                                         )
@@ -664,16 +669,20 @@ class MainActivity : ComponentActivity() {
                         }
 
                         pendingSendJobIdToUniverse?.let { targetJobId ->
+                            val writableProjects = universeProjects.filter { it.canEdit }
                             AlertDialog(
                                 onDismissRequest = { pendingSendJobIdToUniverse = null },
                                 title = { Text("Send File to Fissal Universe") },
                                 text = {
-                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        if (universeProjects.isEmpty()) {
-                                            Text("No cached Universes yet. Open the Universe tab to sync or create one first.")
+                                    Column(
+                                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (writableProjects.isEmpty()) {
+                                            Text("No writable Universes yet. Open the Universe tab to sync or create one first.")
                                         } else {
                                             Text("Choose the destination Universe project:")
-                                            universeProjects.forEach { proj ->
+                                            writableProjects.forEach { proj ->
                                                 OutlinedButton(
                                                     onClick = {
                                                         viewModel.sendCompletedJobToUniverse(targetJobId, proj.id, null, null)
@@ -690,6 +699,34 @@ class MainActivity : ComponentActivity() {
                                 confirmButton = {},
                                 dismissButton = {
                                     TextButton(onClick = { pendingSendJobIdToUniverse = null }) { Text("Cancel") }
+                                }
+                            )
+                        }
+
+                        pendingPairLinkState.value?.let { (targetBase, token) ->
+                            AlertDialog(
+                                onDismissRequest = { pendingPairLinkState.value = null },
+                                title = { Text("Confirm Relay Pairing") },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("Pair Redfur Forge with:")
+                                        Text(targetBase, color = ArcRelayCyan)
+                                        if (relayConnection != null) {
+                                            Text(
+                                                "Warning: this will replace your existing session (${relayConnection?.displayName} on ${relayConnection?.baseUrl}).",
+                                                color = AmberActive
+                                            )
+                                        }
+                                    }
+                                },
+                                confirmButton = {
+                                    Button(onClick = {
+                                        pendingPairLinkState.value = null
+                                        viewModel.connectRelayViaPairingLink(targetBase, token)
+                                    }) { Text("Pair Device") }
+                                },
+                                dismissButton = {
+                                    TextButton(onClick = { pendingPairLinkState.value = null }) { Text("Cancel") }
                                 }
                             )
                         }
@@ -801,13 +838,14 @@ class MainActivity : ComponentActivity() {
                         dataUri.toString(),
                         RelayAuthVault.DEFAULT_FORGE_BASE_URL
                     )
+                    intent.data = null
                     viewModel.dismissSampleLabForNavigation()
                     viewModel.closeStudioSession()
                     viewModel.selectTab(MainTab.UNIVERSE)
-                    if (parsed.second.isNotBlank()) {
-                        viewModel.connectRelayViaPairingLink(parsed.first, parsed.second)
+                    if (parsed.second.isNotBlank() && FissalForgeApiClient.isTrustedRelayBaseUrl(parsed.first)) {
+                        pendingPairLinkState.value = parsed
                     } else {
-                        viewModel.showBanner("Pairing link was missing its token. Tap Open ech-o.net/pair to try again.")
+                        viewModel.showBanner("Pairing link was invalid, used insecure HTTP, or missed its token.")
                     }
                 }
             }

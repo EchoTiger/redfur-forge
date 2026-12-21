@@ -2,11 +2,13 @@
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="file" path="auth_vault" />
+        <exclude domain="file" path="relay_auth_vault" />
         <exclude domain="file" path="auth_tmp" />
         <exclude domain="root" path="app_webview" />
     </cloud-backup>
     <device-transfer>
         <exclude domain="file" path="auth_vault" />
+        <exclude domain="file" path="relay_auth_vault" />
         <exclude domain="file" path="auth_tmp" />
         <exclude domain="root" path="app_webview" />
     </device-transfer>

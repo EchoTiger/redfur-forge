@@ -9,4 +9,7 @@
     <cache-path
         name="updates"
         path="updates/" />
+    <cache-path
+        name="relay_handoff"
+        path="relay_handoff/" />
 </paths>

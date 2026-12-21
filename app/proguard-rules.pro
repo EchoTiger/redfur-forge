@@ -14,6 +14,7 @@
 
 # kotlinx.serialization models & generated serializers
 -keep class com.fissal.forge.domain.model.** { *; }
+-keep class com.fissal.forge.relay.** { *; }
 -keep class com.fissal.forge.auth.NetscapeCookieRecord** { *; }
 -keep class com.fissal.forge.auth.SiteAuthVault$** { *; }
 -keep,includedescriptorclasses class com.fissal.forge.**$$serializer { *; }

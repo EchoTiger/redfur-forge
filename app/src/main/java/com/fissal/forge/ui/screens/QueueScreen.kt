@@ -348,6 +348,9 @@ fun QueueScreen(
                             }
                         },
                         onForgeTrack = onForgeJob,
+                        onSendTrackToUniverse = if (isRelayConnected && onSendJobToUniverse != null) {
+                            { jobId -> onSendJobToUniverse(jobId) }
+                        } else null,
                         onForgeCompletedGroup = { onForgePlaylistGroup(entry.groupId) },
                         onCancelTrack = onCancelJob,
                         onRetryTrack = onRetryJob,
@@ -389,6 +392,7 @@ private fun PlaylistGroupCard(
     onCopyTrack: (String) -> Unit,
     onShareTrack: (ForgeJobEntity) -> Unit,
     onForgeTrack: (String) -> Unit,
+    onSendTrackToUniverse: ((String) -> Unit)? = null,
     onForgeCompletedGroup: () -> Unit,
     onCancelTrack: (String) -> Unit,
     onRetryTrack: (String) -> Unit,
@@ -630,6 +634,7 @@ private fun PlaylistGroupCard(
                             onCopy = { onCopyTrack(trackJob.id) },
                             onShare = { onShareTrack(trackJob) },
                             onForge = { onForgeTrack(trackJob.id) },
+                            onSendToUniverse = onSendTrackToUniverse?.let { cb -> { cb(trackJob.id) } },
                             onCancel = { onCancelTrack(trackJob.id) },
                             onRetry = { onRetryTrack(trackJob.id) },
                             onRemove = { onRemoveTrack(trackJob.id) }
@@ -755,6 +760,16 @@ private fun PlaylistTrackJobRow(
                                         tint = EmberFlame,
                                         modifier = Modifier.size(16.dp)
                                     )
+                                }
+                                if (onSendToUniverse != null) {
+                                    IconButton(onClick = onSendToUniverse, modifier = Modifier.size(30.dp)) {
+                                        Icon(
+                                            Icons.Rounded.Hub,
+                                            contentDescription = "Send track to Fissal Universe",
+                                            tint = ArcRelayCyan,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    }
                                 }
                                 IconButton(onClick = onCopy, modifier = Modifier.size(30.dp)) {
                                     Icon(

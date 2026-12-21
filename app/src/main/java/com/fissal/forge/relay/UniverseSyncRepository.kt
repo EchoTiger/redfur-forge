@@ -50,14 +50,28 @@ class UniverseSyncRepository(
     fun observeShots(projectId: String): Flow<List<CachedShotEntity>> =
         dao.observeShotsForProject(projectId)
 
+    suspend fun clearCachedUniverseData() {
+        dao.clearProjects()
+        dao.clearEntities()
+        dao.clearShots()
+        dao.clearRemoteJobs()
+        _runtimeStatus.value = RelayRuntimeStatus()
+    }
+
     suspend fun syncBootstrap(probeRtx: Boolean = false): Result<Unit> {
+        authVault.awaitReady()
         if (authVault.currentBearerToken().isNullOrBlank()) return Result.success(Unit)
         _runtimeStatus.value = _runtimeStatus.value.copy(isSyncing = true, lastError = null)
         return runCatching {
             flushPendingOfflineEdits()
             val boot = api.fetchBootstrap(probeRtx).getOrThrow()
             if (!boot.ok) error(boot.error ?: "Bootstrap failed")
-            dao.upsertProjects(boot.projects.map { it.toCache() })
+            if (boot.projects.isEmpty()) {
+                dao.clearProjects()
+            } else {
+                dao.upsertProjects(boot.projects.map { it.toCache() })
+                dao.deleteProjectsNotIn(boot.projects.map { it.id })
+            }
             dao.upsertRemoteJobs(boot.renderJobs.map { it.toCache() })
             val rtx = boot.rtx
             val gpuText = if (rtx?.online == true && rtx.gpu != null) {
@@ -84,16 +98,37 @@ class UniverseSyncRepository(
         }
     }
 
-    suspend fun syncProjectDetail(projectId: String): Result<Unit> {
-        if (authVault.currentBearerToken().isNullOrBlank()) return Result.success(Unit)
+    suspend fun syncProjectDetail(projectId: String): Result<List<CopilotThreadDto>> {
+        authVault.awaitReady()
+        if (authVault.currentBearerToken().isNullOrBlank()) return Result.success(emptyList())
         return runCatching {
             flushPendingOfflineEdits()
             val detail = api.fetchProjectDetail(projectId).getOrThrow()
-            detail.project?.let { dao.upsertProject(it.toCache()) }
+            detail.project?.let { p ->
+                val existing = dao.getProjectById(p.id)
+                val cached = p.toCache().let { c ->
+                    c.copy(
+                        entityCount = if (detail.entities.isNotEmpty() || c.entityCount == 0) detail.entities.size else (existing?.entityCount ?: c.entityCount),
+                        shotCount = if (detail.shots.isNotEmpty() || c.shotCount == 0) detail.shots.size else (existing?.shotCount ?: c.shotCount)
+                    )
+                }
+                dao.upsertProject(cached)
+            }
             val pendingIds = dao.getPendingPushEntities().map { it.id }.toSet()
-            dao.upsertEntities(detail.entities.filterNot { it.id in pendingIds }.map { it.toCache() })
-            dao.upsertShots(detail.shots.map { it.toCache() })
+            val syncedEntities = detail.entities.filterNot { it.id in pendingIds }.map { it.toCache() }
+            if (syncedEntities.isNotEmpty()) dao.upsertEntities(syncedEntities)
+            val serverEntityIds = detail.entities.map { it.id }
+            if (serverEntityIds.isEmpty()) dao.deleteAllSyncedEntitiesForProject(projectId)
+            else dao.deleteSyncedEntitiesNotIn(projectId, serverEntityIds)
+
+            if (detail.shots.isNotEmpty()) {
+                dao.upsertShots(detail.shots.map { it.toCache() })
+                dao.deleteShotsNotIn(projectId, detail.shots.map { it.id })
+            } else {
+                dao.deleteAllShotsForProject(projectId)
+            }
             dao.upsertRemoteJobs(detail.renderJobs.map { it.toCache() })
+            detail.threads
         }
     }
 
@@ -159,6 +194,15 @@ class UniverseSyncRepository(
             val res = api.updateEntity(item.id, item.name, item.summary, vb, vp)
             if (res.isSuccess) {
                 dao.upsertEntity(res.getOrThrow().toCache())
+            } else {
+                val msg = res.exceptionOrNull()?.message.orEmpty()
+                if (msg.contains("HTTP 403") || msg.contains("HTTP 404")) {
+                    // Terminal server rejection — mark synced/clear retry loop & surface error
+                    dao.upsertEntity(item.copy(syncState = UniverseSyncState.SYNCED))
+                    _runtimeStatus.value = _runtimeStatus.value.copy(
+                        lastError = "Offline edit for @${item.handle} discarded ($msg)"
+                    )
+                }
             }
         }
     }
@@ -170,7 +214,8 @@ class UniverseSyncRepository(
         targetRole: String,
         prompt: String,
         sourceAssetId: String? = null,
-        allowCloudFallback: Boolean = false
+        allowCloudFallback: Boolean = false,
+        aspectRatio: String? = null
     ): Result<RemoteForgeJobEntity> {
         val payload = buildJsonObject {
             put("project_id", projectId)
@@ -179,6 +224,7 @@ class UniverseSyncRepository(
             put("target_role", targetRole)
             put("prompt", prompt)
             if (!sourceAssetId.isNullOrBlank()) put("source_asset_id", sourceAssetId)
+            if (!aspectRatio.isNullOrBlank()) put("aspect_ratio", aspectRatio)
             if (modality == "image") put("force_txt2img", true)
             put("queue_for_wake", true)
             put("allow_cloud_fallback", allowCloudFallback)

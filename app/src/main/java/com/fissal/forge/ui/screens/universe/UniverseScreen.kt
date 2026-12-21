@@ -5,9 +5,16 @@ import android.content.Intent
 import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Toast
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import java.net.URI
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -138,17 +145,19 @@ fun UniverseScreen(
     onConnectPairingLink: (baseUrl: String, pairLink: String) -> Unit,
     onConnectPinLogin: (baseUrl: String, identifier: String, passcode: String) -> Unit,
     onSyncNow: () -> Unit,
+    onPollTick: () -> Unit = onSyncNow,
     onSelectProject: (String?) -> Unit,
     onCreateProject: (name: String, desc: String, visibility: String, artStyle: String) -> Unit,
     onCreateEntity: (projectId: String, type: String, name: String, summary: String, traits: String) -> Unit,
     onSaveEntity: (CachedEntityEntity, String, String, VisualBibleDto, VoiceProfileDto) -> Unit,
-    onEntityRender: (projectId: String, entityId: String, modality: String, role: String, prompt: String, sourceAssetId: String?, allowCloud: Boolean) -> Unit,
+    onEntityRender: (projectId: String, entityId: String, modality: String, role: String, prompt: String, sourceAssetId: String?, allowCloud: Boolean, aspectRatio: String?) -> Unit,
     onComposeShot: (projectId: String, title: String, prompt: String, groundedIds: List<String>, aspect: String, allowCloud: Boolean) -> Unit,
     onRenderExistingShot: (projectId: String, shotId: String, prompt: String, groundedIds: List<String>, aspect: String, allowCloud: Boolean) -> Unit,
     onPolishPrompt: (projectId: String?, entityIds: List<String>, modality: String, prompt: String) -> Unit,
     onDismissPolish: () -> Unit,
     onSendDirectorMessage: (projectId: String?, message: String) -> Unit,
     onExecuteCopilotPlan: (planId: String, threadId: String, mode: String, allowCloud: Boolean) -> Unit,
+    onCancelCopilotPlan: (planId: String) -> Unit = {},
     onOpenRemoteAssetInLocalStudio: (assetId: String, suggestedExt: String) -> Unit,
     onCancelRemoteJob: (String) -> Unit
 ) {
@@ -183,11 +192,22 @@ fun UniverseScreen(
     }
 
     val hasActiveRemoteJobs = remoteJobs.any { it.isActive }
-    LaunchedEffect(connection.userId, activeProjectId, hasActiveRemoteJobs) {
-        if (hasActiveRemoteJobs) {
-            while (true) {
-                delay(4_000L)
-                onSyncNow()
+    val hasAuthError = runtimeStatus.lastError?.contains("HTTP 401") == true ||
+        runtimeStatus.lastError?.contains("expired or revoked", ignoreCase = true) == true
+    val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(lifecycleOwner, connection.userId, activeProjectId, hasActiveRemoteJobs, hasAuthError) {
+        if (hasActiveRemoteJobs && !hasAuthError) {
+            lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var backoffMs = 5_000L
+                while (true) {
+                    delay(backoffMs)
+                    onPollTick()
+                    backoffMs = if (runtimeStatus.lastError != null) {
+                        (backoffMs + 3_000L).coerceAtMost(15_000L)
+                    } else {
+                        5_000L
+                    }
+                }
             }
         }
     }
@@ -373,6 +393,9 @@ fun UniverseScreen(
                                 label = { Text(sec.label) }
                             )
                         }
+                        if (!activeProject.canEdit) {
+                            Text("Read-Only Shared", style = MaterialTheme.typography.labelSmall, color = AmberActive)
+                        }
                     }
                 }
             }
@@ -395,14 +418,16 @@ fun UniverseScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text("Entities (${entities.size})", style = MaterialTheme.typography.titleMedium, color = CrispWhite, fontWeight = FontWeight.Bold)
-                            Button(
-                                onClick = { showNewEntityDialog = true },
-                                colors = ButtonDefaults.buttonColors(containerColor = EmberFlame, contentColor = ObsidianBg),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.size(4.dp))
-                                Text("Add Entity")
+                            if (activeProject.canEdit) {
+                                Button(
+                                    onClick = { showNewEntityDialog = true },
+                                    colors = ButtonDefaults.buttonColors(containerColor = EmberFlame, contentColor = ObsidianBg),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.size(4.dp))
+                                    Text("Add Entity")
+                                }
                             }
                         }
                     }
@@ -418,8 +443,11 @@ fun UniverseScreen(
                             thumbUrl = (ent.primaryImageAssetId ?: ent.refSheetAssetId)?.let(assetThumbUrl),
                             onClick = { editingEntity = ent },
                             onView3d = { viewing3dEntity = ent },
-                            onQuickPortrait = if (ent.primaryImageAssetId.isNullOrBlank() && !isBusy) {
-                                { onEntityRender(ent.projectId, ent.id, "image", "portrait", quickPrompt, null, allowCloudFallback) }
+                            onQuickPortrait = if (activeProject.canEdit && ent.primaryImageAssetId.isNullOrBlank() && !isBusy) {
+                                {
+                                    val ar = if (ent.entityType == "scene") "16:9" else if (ent.entityType == "character") "3:4" else "1:1"
+                                    onEntityRender(ent.projectId, ent.id, "image", "portrait", quickPrompt, null, allowCloudFallback, ar)
+                                }
                             } else null
                         )
                     }
@@ -506,9 +534,8 @@ fun UniverseScreen(
                                     Button(
                                         onClick = {
                                             onComposeShot(activeProject.id, shotTitle, shotPrompt, selectedEntityIds, shotAspect, allowCloudFallback)
-                                            shotTitle = ""
                                         },
-                                        enabled = !isBusy && shotPrompt.isNotBlank(),
+                                        enabled = activeProject.canEdit && !isBusy && shotPrompt.isNotBlank(),
                                         colors = ButtonDefaults.buttonColors(containerColor = EmberFlame, contentColor = ObsidianBg),
                                         modifier = Modifier.weight(1.2f)
                                     ) {
@@ -530,7 +557,7 @@ fun UniverseScreen(
                                 val mediaId = shot.assetId
                                 if (!mediaId.isNullOrBlank()) {
                                     AuthedRemoteImage(
-                                        url = assetFileUrl(mediaId),
+                                        url = assetThumbUrl(mediaId),
                                         bearer = authBearerToken,
                                         contentDescription = shot.title,
                                         modifier = Modifier
@@ -641,7 +668,7 @@ fun UniverseScreen(
                     }
 
                     val msgs = copilotThread?.messages.orEmpty().reversed()
-                    items(msgs, key = { it.id.ifBlank { it.createdAt.toString() } }) { msg ->
+                    items(msgs.withIndex().toList(), key = { (idx, msg) -> "${msg.id.ifBlank { msg.createdAt.toString() }}_$idx" }) { (_, msg) ->
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (msg.role == "user") RelaySurface else FurnaceCard,
@@ -680,20 +707,26 @@ fun UniverseScreen(
                                     }
                                     val tid = copilotThread?.id
                                     if (!tid.isNullOrBlank() && plan.status != "completed") {
+                                        val isPlanRunning = plan.status == "running"
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Button(
                                                 onClick = { onExecuteCopilotPlan(plan.id, tid, "all", allowCloudFallback) },
-                                                enabled = !isBusy,
+                                                enabled = !isBusy && !isPlanRunning,
                                                 colors = ButtonDefaults.buttonColors(containerColor = EmberFlame, contentColor = ObsidianBg)
                                             ) {
                                                 Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Text("Run All")
+                                                Text(if (isPlanRunning) "Running…" else "Run All")
                                             }
                                             OutlinedButton(
                                                 onClick = { onExecuteCopilotPlan(plan.id, tid, "step", allowCloudFallback) },
-                                                enabled = !isBusy
+                                                enabled = !isBusy && !isPlanRunning
                                             ) {
                                                 Text("Next Step")
+                                            }
+                                            if (isPlanRunning) {
+                                                TextButton(onClick = { onCancelCopilotPlan(plan.id) }) {
+                                                    Text("Stop", color = CoralError)
+                                                }
                                             }
                                         }
                                     }
@@ -788,45 +821,54 @@ fun UniverseScreen(
         var ePromptFrag by remember(ent.id) { mutableStateOf(parsedVb.promptFragment) }
         var voiceLine by remember(ent.id) { mutableStateOf("Warm sands, ${ent.name}. Voice check live!") }
 
+        val canEditActive = activeProject?.canEdit == true
         AlertDialog(
             onDismissRequest = { editingEntity = null },
             title = { Text("${ent.name} (@${ent.handle})") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = eName, onValueChange = { eName = it }, label = { Text("Name") }, singleLine = true)
-                    OutlinedTextField(value = eSummary, onValueChange = { eSummary = it }, label = { Text("Summary") })
-                    OutlinedTextField(value = eTraits, onValueChange = { eTraits = it }, label = { Text("Visual Traits") })
-                    OutlinedTextField(value = ePromptFrag, onValueChange = { ePromptFrag = it }, label = { Text("Grounding Fragment") })
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = {
-                            onEntityRender(ent.projectId, ent.id, "image", "portrait", ePromptFrag.ifBlank { eTraits.ifBlank { eName } }, null, allowCloudFallback)
-                            editingEntity = null
-                        }) { Text("🎨 Portrait") }
-                        if (!ent.primaryImageAssetId.isNullOrBlank()) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(value = eName, onValueChange = { eName = it }, label = { Text("Name") }, singleLine = true, enabled = canEditActive)
+                    OutlinedTextField(value = eSummary, onValueChange = { eSummary = it }, label = { Text("Summary") }, enabled = canEditActive)
+                    OutlinedTextField(value = eTraits, onValueChange = { eTraits = it }, label = { Text("Visual Traits") }, enabled = canEditActive)
+                    OutlinedTextField(value = ePromptFrag, onValueChange = { ePromptFrag = it }, label = { Text("Grounding Fragment") }, enabled = canEditActive)
+                    if (canEditActive) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             OutlinedButton(onClick = {
-                                onEntityRender(ent.projectId, ent.id, "ref_sheet", "ref_sheet", ePromptFrag.ifBlank { eTraits }, ent.primaryImageAssetId, allowCloudFallback)
+                                val ar = if (ent.entityType == "scene") "16:9" else if (ent.entityType == "character") "3:4" else "1:1"
+                                onEntityRender(ent.projectId, ent.id, "image", "portrait", ePromptFrag.ifBlank { eTraits.ifBlank { eName } }, null, allowCloudFallback, ar)
                                 editingEntity = null
-                            }) { Text("📋 Ref Sheet") }
-                            OutlinedButton(onClick = {
-                                onEntityRender(ent.projectId, ent.id, "3d", "mesh3d", "", ent.primaryImageAssetId, false)
-                                editingEntity = null
-                            }) { Text("🧊 3D .GLB") }
+                            }) { Text("🎨 Portrait") }
+                            if (!ent.primaryImageAssetId.isNullOrBlank()) {
+                                OutlinedButton(onClick = {
+                                    onEntityRender(ent.projectId, ent.id, "ref_sheet", "ref_sheet", ePromptFrag.ifBlank { eTraits }, ent.primaryImageAssetId, allowCloudFallback, "16:9")
+                                    editingEntity = null
+                                }) { Text("📋 Ref Sheet") }
+                                OutlinedButton(onClick = {
+                                    onEntityRender(ent.projectId, ent.id, "3d", "mesh3d", "", ent.primaryImageAssetId, false, null)
+                                    editingEntity = null
+                                }) { Text("🧊 3D .GLB") }
+                            }
                         }
-                    }
-                    if (ent.entityType == "character") {
-                        OutlinedTextField(value = voiceLine, onValueChange = { voiceLine = it }, label = { Text("Test Voice Line") }, singleLine = true)
-                        OutlinedButton(onClick = {
-                            onEntityRender(ent.projectId, ent.id, "speech", "voice_line", voiceLine, null, false)
-                            editingEntity = null
-                        }) { Text("🗣️ Speak Line") }
+                        if (ent.entityType == "character") {
+                            OutlinedTextField(value = voiceLine, onValueChange = { voiceLine = it }, label = { Text("Test Voice Line") }, singleLine = true)
+                            OutlinedButton(onClick = {
+                                onEntityRender(ent.projectId, ent.id, "speech", "voice_line", voiceLine, null, false, null)
+                                editingEntity = null
+                            }) { Text("🗣️ Speak Line") }
+                        }
                     }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    onSaveEntity(ent, eName, eSummary, parsedVb.copy(traits = eTraits, promptFragment = ePromptFrag), parsedVp)
-                    editingEntity = null
-                }) { Text("Save (Offline-Safe)") }
+                if (canEditActive) {
+                    Button(onClick = {
+                        onSaveEntity(ent, eName, eSummary, parsedVb.copy(traits = eTraits, promptFragment = ePromptFrag), parsedVp)
+                        editingEntity = null
+                    }) { Text("Save (Offline-Safe)") }
+                }
             },
             dismissButton = { TextButton(onClick = { editingEntity = null }) { Text("Close") } }
         )
@@ -842,6 +884,7 @@ fun UniverseScreen(
                 text = {
                     ModelViewer3dBox(
                         glbUrl = assetFileUrl(meshId),
+                        relayBaseUrl = connection.baseUrl,
                         bearerToken = authBearerToken,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -892,14 +935,7 @@ private fun RelayConnectOnboarding(
     var identifier by rememberSaveable { mutableStateOf("echo") }
     var passcode by rememberSaveable { mutableStateOf("") }
 
-    fun derivePairPortalUrl(rawBase: String): String {
-        val norm = RelayAuthVault.normalizeBaseUrl(rawBase)
-        return if (norm.contains("ech-o.net", ignoreCase = true)) {
-            "https://ech-o.net/pair?app=redfur-forge"
-        } else {
-            "${norm.trimEnd('/')}/pair?app=redfur-forge"
-        }
-    }
+    fun derivePairPortalUrl(rawBase: String): String = derivePairPortalUrlForHost(rawBase)
 
     LazyColumn(
         modifier = Modifier
@@ -1197,28 +1233,89 @@ private fun AuthedRemoteImage(
     AsyncImage(model = req, contentDescription = contentDescription, contentScale = ContentScale.Crop, modifier = modifier)
 }
 
+internal fun derivePairPortalUrlForHost(rawBase: String): String {
+    val norm = RelayAuthVault.normalizeBaseUrl(rawBase)
+    val host = runCatching { URI(norm).host?.lowercase() }.getOrNull().orEmpty()
+    return if (host == "ech-o.net" || host.endsWith(".ech-o.net")) {
+        "https://ech-o.net/pair?app=redfur-forge"
+    } else {
+        "${norm.trimEnd('/')}/pair?app=redfur-forge"
+    }
+}
+
+internal fun htmlEscapeAttr(raw: String): String = buildString(raw.length) {
+    for (ch in raw) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(ch)
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun ModelViewer3dBox(glbUrl: String, bearerToken: String?, modifier: Modifier = Modifier) {
+private fun ModelViewer3dBox(
+    glbUrl: String,
+    relayBaseUrl: String,
+    bearerToken: String?,
+    modifier: Modifier = Modifier
+) {
+    val safeOrigin = remember(relayBaseUrl) {
+        val norm = RelayAuthVault.normalizeBaseUrl(relayBaseUrl).trimEnd('/')
+        "$norm/"
+    }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
+                settings.domStorageEnabled = false
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
                     override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                         val u = request?.url?.toString() ?: return null
                         if (u == glbUrl && !bearerToken.isNullOrBlank()) {
                             return runCatching {
-                                val conn = java.net.URL(u).openConnection() as java.net.HttpURLConnection
-                                conn.setRequestProperty("Authorization", "Bearer $bearerToken")
-                                WebResourceResponse("model/gltf-binary", null, conn.inputStream)
+                                val conn = (java.net.URL(u).openConnection() as java.net.HttpURLConnection).apply {
+                                    connectTimeout = 10_000
+                                    readTimeout = 30_000
+                                    instanceFollowRedirects = false
+                                    setRequestProperty("Authorization", "Bearer $bearerToken")
+                                }
+                                val code = conn.responseCode
+                                if (code !in 200..299) {
+                                    conn.disconnect()
+                                    return WebResourceResponse("text/plain", "utf-8", code, "Error", emptyMap(), java.io.ByteArrayInputStream(ByteArray(0)))
+                                }
+                                val bytes = conn.inputStream.use { it.readBytes() }
+                                conn.disconnect()
+                                val originHeader = safeOrigin.trimEnd('/')
+                                val headers = mapOf(
+                                    "Access-Control-Allow-Origin" to originHeader,
+                                    "Cache-Control" to "no-store"
+                                )
+                                WebResourceResponse(
+                                    "model/gltf-binary",
+                                    null,
+                                    200,
+                                    "OK",
+                                    headers,
+                                    java.io.ByteArrayInputStream(bytes)
+                                )
                             }.getOrNull()
                         }
                         return super.shouldInterceptRequest(view, request)
                     }
                 }
+                val escapedSrc = htmlEscapeAttr(glbUrl)
                 val html = """
                     <!doctype html>
                     <html><head>
@@ -1226,11 +1323,17 @@ private fun ModelViewer3dBox(glbUrl: String, bearerToken: String?, modifier: Mod
                     <script type="module" src="https://ajax.googleapis.com/ajax/libs/model-viewer/4.0.0/model-viewer.min.js"></script>
                     <style>html,body,model-viewer{margin:0;width:100%;height:100%;background:#0a0f1a;}</style>
                     </head><body>
-                    <model-viewer src="$glbUrl" camera-controls auto-rotate shadow-intensity="0.8"></model-viewer>
+                    <model-viewer src="$escapedSrc" camera-controls auto-rotate shadow-intensity="0.8"></model-viewer>
                     </body></html>
                 """.trimIndent()
-                loadDataWithBaseURL("https://forge.ech-o.net/", html, "text/html", "utf-8", null)
+                loadDataWithBaseURL(safeOrigin, html, "text/html", "utf-8", null)
             }
+        },
+        onRelease = { webView ->
+            webView.stopLoading()
+            webView.loadUrl("about:blank")
+            webView.clearHistory()
+            webView.destroy()
         }
     )
 }

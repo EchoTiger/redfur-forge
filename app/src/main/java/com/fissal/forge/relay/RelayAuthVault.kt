@@ -3,6 +3,7 @@ package com.fissal.forge.relay
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,7 +19,10 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.InvalidKeyException
 import java.security.KeyStore
+import java.security.UnrecoverableKeyException
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -35,8 +39,8 @@ data class RelayConnectionSummary(
 
 /**
  * Android Keystore-backed AES/GCM/NoPadding vault for the optional Fissal Forge Relay session.
- * Public/offline Redfur Forge users never write anything here; Relay bearer tokens never enter
- * Room, DataStore, exports, or diagnostics.
+ * Stored in its own sibling directory (`filesDir/relay_auth_vault/`) so SiteAuthVault never
+ * scans or deletes it. Relay bearer tokens never enter Room, DataStore, exports, or diagnostics.
  */
 class RelayAuthVault(context: Context) {
 
@@ -52,9 +56,11 @@ class RelayAuthVault(context: Context) {
     )
 
     private val appContext = context.applicationContext
-    private val vaultFile = File(File(appContext.filesDir, "auth_vault"), "relay_session.enc")
+    private val vaultDir = File(appContext.filesDir, "relay_auth_vault")
+    private val vaultFile = File(vaultDir, "relay_session.enc")
     private val mutex = Mutex()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val initialLoadComplete = CompletableDeferred<Unit>()
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
     @Volatile
@@ -65,12 +71,20 @@ class RelayAuthVault(context: Context) {
 
     init {
         scope.launch {
-            mutex.withLock {
-                val loaded = runCatching { readLocked() }.getOrNull()
-                cachedCreds = loaded
-                _connectionFlow.value = loaded?.toSummary()
+            try {
+                mutex.withLock {
+                    val loaded = runCatching { readLocked() }.getOrNull()
+                    cachedCreds = loaded
+                    _connectionFlow.value = loaded?.toSummary()
+                }
+            } finally {
+                initialLoadComplete.complete(Unit)
             }
         }
+    }
+
+    suspend fun awaitReady() {
+        initialLoadComplete.await()
     }
 
     fun currentBearerToken(): String? = cachedCreds?.bearerToken?.takeIf { it.isNotBlank() }
@@ -105,37 +119,97 @@ class RelayAuthVault(context: Context) {
     suspend fun disconnectAndWipe() = mutex.withLock {
         cachedCreds = null
         _connectionFlow.value = null
-        runCatching { if (vaultFile.exists()) vaultFile.delete() }
+        runCatching {
+            if (vaultFile.exists()) vaultFile.delete()
+            vaultDir.listFiles()?.forEach { f ->
+                if (f.name.endsWith(".tmp")) f.delete()
+            }
+        }
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) {
+                ks.deleteEntry(KEY_ALIAS)
+            }
+        }
     }
 
     private fun writeLocked(creds: StoredRelayCredentials) {
-        vaultFile.parentFile?.mkdirs()
-        val plaintext = json.encodeToString(creds).toByteArray(Charsets.UTF_8)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(plaintext)
-        val combined = ByteArray(1 + iv.size + ciphertext.size)
-        combined[0] = iv.size.toByte()
-        System.arraycopy(iv, 0, combined, 1, iv.size)
-        System.arraycopy(ciphertext, 0, combined, 1 + iv.size, ciphertext.size)
-        vaultFile.writeBytes(combined)
+        vaultDir.mkdirs()
         runCatching {
-            Files.setPosixFilePermissions(vaultFile.toPath(), PosixFilePermissions.fromString("rw-------"))
+            Files.setPosixFilePermissions(vaultDir.toPath(), PosixFilePermissions.fromString("rwx------"))
         }
+        val plaintext = json.encodeToString(creds).toByteArray(Charsets.UTF_8)
+        val tmpFile = File(vaultDir, "relay_session.enc.tmp.${System.nanoTime()}")
+        try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.ENCRYPT_MODE, getOrCreateSecretKey())
+            val iv = cipher.iv
+            val ciphertext = cipher.doFinal(plaintext)
+            val combined = ByteArray(1 + iv.size + ciphertext.size)
+            combined[0] = iv.size.toByte()
+            System.arraycopy(iv, 0, combined, 1, iv.size)
+            System.arraycopy(ciphertext, 0, combined, 1 + iv.size, ciphertext.size)
+            tmpFile.writeBytes(combined)
+            enforceOwnerOnly(tmpFile)
+            if (!tmpFile.renameTo(vaultFile)) {
+                vaultFile.writeBytes(combined)
+                enforceOwnerOnly(vaultFile)
+                tmpFile.delete()
+            } else {
+                enforceOwnerOnly(vaultFile)
+            }
+        } finally {
+            plaintext.fill(0)
+            if (tmpFile.exists()) runCatching { tmpFile.delete() }
+        }
+    }
+
+    private fun enforceOwnerOnly(file: File) {
+        runCatching {
+            Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-------"))
+        }
+        file.setReadable(false, false)
+        file.setReadable(true, true)
+        file.setWritable(false, false)
+        file.setWritable(true, true)
     }
 
     private fun readLocked(): StoredRelayCredentials? {
         if (!vaultFile.exists() || vaultFile.length() < 16L) return null
         val bytes = vaultFile.readBytes()
         val ivLen = bytes[0].toInt() and 0xFF
-        if (ivLen < 8 || bytes.size <= 1 + ivLen) return null
+        if (ivLen != 12 || bytes.size <= 1 + ivLen) {
+            runCatching { vaultFile.delete() }
+            return null
+        }
         val iv = bytes.copyOfRange(1, 1 + ivLen)
         val cipherText = bytes.copyOfRange(1 + ivLen, bytes.size)
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
-        val plain = cipher.doFinal(cipherText).toString(Charsets.UTF_8)
-        return json.decodeFromString<StoredRelayCredentials>(plain)
+        var plainBytes: ByteArray? = null
+        return try {
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), GCMParameterSpec(128, iv))
+            plainBytes = cipher.doFinal(cipherText)
+            json.decodeFromString<StoredRelayCredentials>(plainBytes.toString(Charsets.UTF_8))
+        } catch (_: AEADBadTagException) {
+            recoverCorruptVaultLocked()
+            null
+        } catch (_: UnrecoverableKeyException) {
+            recoverCorruptVaultLocked()
+            null
+        } catch (_: InvalidKeyException) {
+            recoverCorruptVaultLocked()
+            null
+        } finally {
+            plainBytes?.fill(0)
+        }
+    }
+
+    private fun recoverCorruptVaultLocked() {
+        runCatching { if (vaultFile.exists()) vaultFile.delete() }
+        runCatching {
+            val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
+        }
     }
 
     private fun getOrCreateSecretKey(): SecretKey {

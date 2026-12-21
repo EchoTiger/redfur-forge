@@ -52,7 +52,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import coil.Coil
+import coil.annotation.ExperimentalCoilApi
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.Locale
@@ -103,6 +107,8 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isUniverseBusy = MutableStateFlow(false)
     val isUniverseBusy: StateFlow<Boolean> = _isUniverseBusy.asStateFlow()
+    private val universeSyncMutex = Mutex()
+    private var lastAccountKey: String? = null
 
     val deviceCapabilities: DeviceCapabilityReport = app.deviceCapabilities
 
@@ -655,15 +661,34 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun relayAssetThumbUrl(assetId: String): String = universeRepo.api.assetThumbUrl(assetId)
     fun relayAssetFileUrl(assetId: String): String = universeRepo.api.assetFileUrl(assetId)
 
+    @OptIn(ExperimentalCoilApi::class)
+    private suspend fun resetCacheForAccountSwitch(newBaseUrl: String, newUserId: String) {
+        val key = "${newBaseUrl.trimEnd('/')}|$newUserId"
+        if (lastAccountKey != null && lastAccountKey != key) {
+            universeRepo.clearCachedUniverseData()
+            _activeUniverseProjectId.value = null
+            _activeCopilotThread.value = null
+            _polishPreview.value = null
+            runCatching {
+                Coil.imageLoader(app).memoryCache?.clear()
+                Coil.imageLoader(app).diskCache?.clear()
+            }
+        }
+        lastAccountKey = key
+    }
+
     fun connectRelayViaPairingLink(baseUrl: String, pairLink: String) {
         viewModelScope.launch {
             _isUniverseBusy.value = true
             try {
+                val prevKey = relayConnection.value?.let { "${it.baseUrl.trimEnd('/')}|${it.userId}" }
+                if (prevKey != null) lastAccountKey = prevKey
                 val deviceName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
                 val res = universeRepo.api.redeemPairingLink(baseUrl, pairLink, deviceName)
                 res.onSuccess { summary ->
+                    resetCacheForAccountSwitch(summary.baseUrl, summary.userId)
                     showBanner("Connected to Fissal Forge as ${summary.displayName}!")
-                    universeRepo.syncBootstrap(probeRtx = true)
+                    syncUniverseNow(probeRtx = true)
                 }.onFailure { err ->
                     showBanner("Pairing failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}")
                 }
@@ -677,10 +702,13 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isUniverseBusy.value = true
             try {
+                val prevKey = relayConnection.value?.let { "${it.baseUrl.trimEnd('/')}|${it.userId}" }
+                if (prevKey != null) lastAccountKey = prevKey
                 val res = universeRepo.api.loginWithPin(baseUrl, identifier, passcode)
                 res.onSuccess { summary ->
+                    resetCacheForAccountSwitch(summary.baseUrl, summary.userId)
                     showBanner("Signed in to Fissal Forge as ${summary.displayName}!")
-                    universeRepo.syncBootstrap(probeRtx = true)
+                    syncUniverseNow(probeRtx = true)
                 }.onFailure { err ->
                     showBanner("Sign-in failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}")
                 }
@@ -690,23 +718,38 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    @OptIn(ExperimentalCoilApi::class)
     fun disconnectRelay() {
         viewModelScope.launch {
             universeRepo.disconnectAndClearCache()
             _activeUniverseProjectId.value = null
             _activeCopilotThread.value = null
+            _polishPreview.value = null
+            lastAccountKey = null
+            runCatching {
+                Coil.imageLoader(app).memoryCache?.clear()
+                Coil.imageLoader(app).diskCache?.clear()
+            }
             showBanner("Disconnected Fissal Forge Relay & wiped Keystore token")
         }
     }
 
-    fun syncUniverseNow() {
+    fun syncUniverseNow(probeRtx: Boolean = true) {
         viewModelScope.launch {
-            universeRepo.syncBootstrap(probeRtx = true)
-            val pid = _activeUniverseProjectId.value
-            if (!pid.isNullOrBlank()) {
-                universeRepo.syncProjectDetail(pid)
-                universeRepo.api.listCopilotThreads(pid).onSuccess { list ->
-                    _activeCopilotThread.value = list.firstOrNull()
+            universeRepo.authVault.awaitReady()
+            if (universeSyncMutex.tryLock()) {
+                try {
+                    universeRepo.syncBootstrap(probeRtx = probeRtx)
+                    val pid = _activeUniverseProjectId.value
+                    if (!pid.isNullOrBlank()) {
+                        universeRepo.syncProjectDetail(pid).onSuccess { threads ->
+                            if (_activeUniverseProjectId.value == pid) {
+                                _activeCopilotThread.value = threads.firstOrNull()
+                            }
+                        }
+                    }
+                } finally {
+                    universeSyncMutex.unlock()
                 }
             }
         }
@@ -717,9 +760,10 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         _activeCopilotThread.value = null
         if (!projectId.isNullOrBlank()) {
             viewModelScope.launch {
-                universeRepo.syncProjectDetail(projectId)
-                universeRepo.api.listCopilotThreads(projectId).onSuccess { list ->
-                    _activeCopilotThread.value = list.firstOrNull()
+                universeRepo.syncProjectDetail(projectId).onSuccess { threads ->
+                    if (_activeUniverseProjectId.value == projectId) {
+                        _activeCopilotThread.value = threads.firstOrNull()
+                    }
                 }
             }
         }
@@ -734,7 +778,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                         showBanner("Created Universe \"${proj.name}\"")
                         selectUniverseProject(proj.id)
                     }
-                    .onFailure { err -> showBanner("Create failed: ${err.message}") }
+                    .onFailure { err -> showBanner("Create failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -747,7 +791,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 universeRepo.createEntity(projectId, type, name, summary, traits)
                     .onSuccess { ent -> showBanner("Added @${ent.handle}") }
-                    .onFailure { err -> showBanner("Entity error: ${err.message}") }
+                    .onFailure { err -> showBanner("Entity error: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -774,16 +818,17 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         role: String,
         prompt: String,
         sourceAssetId: String?,
-        allowCloud: Boolean
+        allowCloud: Boolean,
+        aspectRatio: String? = null
     ) {
         viewModelScope.launch {
             _isUniverseBusy.value = true
             try {
-                universeRepo.submitEntityRender(projectId, entityId, modality, role, prompt, sourceAssetId, allowCloud)
+                universeRepo.submitEntityRender(projectId, entityId, modality, role, prompt, sourceAssetId, allowCloud, aspectRatio)
                     .onSuccess { job ->
                         showBanner(if (job.status == "queued_for_wake") "Queued for RTX wake!" else "Dispatched $modality to RTX 5070 Ti")
                     }
-                    .onFailure { err -> showBanner("Render failed: ${err.message}") }
+                    .onFailure { err -> showBanner("Render failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -805,7 +850,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     .onSuccess { job ->
                         showBanner(if (job.status == "queued_for_wake") "Shot queued for RTX wake!" else "Forging shot on RTX 5070 Ti!")
                     }
-                    .onFailure { err -> showBanner("Compose failed: ${err.message}") }
+                    .onFailure { err -> showBanner("Compose failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -827,7 +872,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                     .onSuccess { job ->
                         showBanner(if (job.status == "queued_for_wake") "Shot queued for RTX wake!" else "Rendering shot on RTX 5070 Ti!")
                     }
-                    .onFailure { err -> showBanner("Render failed: ${err.message}") }
+                    .onFailure { err -> showBanner("Render failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -841,9 +886,9 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 universeRepo.api.polishPrompt(projectId, entityIds, modality, prompt)
                     .onSuccess { res ->
                         if (res.ok) _polishPreview.value = res
-                        else showBanner("Polish error: ${res.error ?: "Unknown"}")
+                        else showBanner("Polish error: ${CredentialRedactor.sanitizeDiagnostic(res.error ?: "Unknown", 140)}")
                     }
-                    .onFailure { err -> showBanner("Polish failed: ${err.message}") }
+                    .onFailure { err -> showBanner("Polish failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -860,7 +905,7 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 universeRepo.api.sendDirectorMessage(_activeCopilotThread.value?.id, projectId, message)
                     .onSuccess { thr -> _activeCopilotThread.value = thr }
-                    .onFailure { err -> showBanner("Fissal Director error: ${err.message}") }
+                    .onFailure { err -> showBanner("Fissal Director error: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -874,12 +919,23 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 universeRepo.api.executeCopilotPlan(planId, threadId, mode, allowCloud)
                     .onSuccess { plan ->
                         showBanner("Blueprint ${plan.status}")
-                        syncUniverseNow()
+                        syncUniverseNow(probeRtx = false)
                     }
-                    .onFailure { err -> showBanner("Plan error: ${err.message}") }
+                    .onFailure { err -> showBanner("Plan error: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
+        }
+    }
+
+    fun cancelCopilotPlan(planId: String) {
+        viewModelScope.launch {
+            universeRepo.api.cancelCopilotPlan(planId)
+                .onSuccess {
+                    showBanner("Cancelled Director plan")
+                    syncUniverseNow(probeRtx = false)
+                }
+                .onFailure { err -> showBanner("Cancel failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 120)}") }
         }
     }
 
@@ -898,10 +954,14 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
                 val dest = File(File(app.cacheDir, "relay_handoff"), "${assetId}$safeExt")
                 universeRepo.api.downloadAssetToFile(assetId, dest)
                     .onSuccess { downloaded ->
-                        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", downloaded)
-                        openStudioForUris(listOf(uri), fromShareIntent = false)
+                        runCatching {
+                            val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", downloaded)
+                            openStudioForUris(listOf(uri), fromShareIntent = false)
+                        }.onFailure { err ->
+                            showBanner("Failed to stage asset for Studio: ${CredentialRedactor.sanitizeDiagnostic(err.message, 120)}")
+                        }
                     }
-                    .onFailure { err -> showBanner("Download to Studio failed: ${err.message}") }
+                    .onFailure { err -> showBanner("Download to Studio failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 120)}") }
             } finally {
                 _isUniverseBusy.value = false
             }
@@ -912,25 +972,40 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val job = jobs.value.firstOrNull { it.id == jobId } ?: return@launch
             val path = job.outputPath
-            if (path.isNullOrBlank()) {
-                showBanner("Output file is no longer cached locally")
-                return@launch
+            val contentUriStr = job.outputUriString
+            var tempCopy: File? = null
+            val file: File? = when {
+                !path.isNullOrBlank() && File(path).exists() -> File(path)
+                !contentUriStr.isNullOrBlank() -> withContext(Dispatchers.IO) {
+                    runCatching {
+                        val uri = Uri.parse(contentUriStr)
+                        val ext = job.outputMimeType?.substringAfter("/", "")?.takeIf { it.isNotBlank() }?.let { ".$it" } ?: ".bin"
+                        val dir = File(app.cacheDir, "relay_handoff").apply { mkdirs() }
+                        val target = File(dir, "upload_${job.id}$ext")
+                        app.contentResolver.openInputStream(uri)?.use { input ->
+                            target.outputStream().use { output -> input.copyTo(output) }
+                        } ?: return@runCatching null
+                        tempCopy = target
+                        target
+                    }.getOrNull()
+                }
+                else -> null
             }
-            val file = File(path)
-            if (!file.exists()) {
-                showBanner("Output file missing on device")
+            if (file == null || !file.exists()) {
+                showBanner("Output file is no longer accessible on device")
                 return@launch
             }
             _isUniverseBusy.value = true
             try {
                 universeRepo.sendLocalFileToProject(file, projectId, entityId, bindAs)
                     .onSuccess {
-                        showBanner("Sent ${file.name} to Fissal Universe!")
+                        showBanner("Sent ${job.title.ifBlank { file.name }} to Fissal Universe!")
                     }
                     .onFailure { err ->
                         showBanner("Upload failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 120)}")
                     }
             } finally {
+                tempCopy?.let { runCatching { it.delete() } }
                 _isUniverseBusy.value = false
             }
         }

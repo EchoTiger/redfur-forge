@@ -44,6 +44,24 @@ interface UniverseDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRemoteJob(item: RemoteForgeJobEntity)
 
+    @Query("SELECT * FROM cached_projects WHERE id = :id LIMIT 1")
+    suspend fun getProjectById(id: String): CachedProjectEntity?
+
+    @Query("DELETE FROM cached_projects WHERE id NOT IN (:ids)")
+    suspend fun deleteProjectsNotIn(ids: List<String>)
+
+    @Query("DELETE FROM cached_entities WHERE projectId = :projectId AND syncState != 'PENDING_PUSH' AND id NOT IN (:ids)")
+    suspend fun deleteSyncedEntitiesNotIn(projectId: String, ids: List<String>)
+
+    @Query("DELETE FROM cached_entities WHERE projectId = :projectId AND syncState != 'PENDING_PUSH'")
+    suspend fun deleteAllSyncedEntitiesForProject(projectId: String)
+
+    @Query("DELETE FROM cached_shots WHERE projectId = :projectId AND id NOT IN (:ids)")
+    suspend fun deleteShotsNotIn(projectId: String, ids: List<String>)
+
+    @Query("DELETE FROM cached_shots WHERE projectId = :projectId")
+    suspend fun deleteAllShotsForProject(projectId: String)
+
     @Query("DELETE FROM cached_projects")
     suspend fun clearProjects()
 

@@ -688,7 +688,7 @@ class SiteAuthVault(context: Context) {
     private fun scanSummariesLocked(): List<ConnectedServiceSummary> {
         ensurePrivateDirectories()
         val files = vaultDir.listFiles { file ->
-            file.isFile && file.name.endsWith(".enc")
+            file.isFile && file.name.endsWith(".enc") && file.name != "relay_session.enc"
         } ?: return emptyList()
 
         val nowEpochSec = System.currentTimeMillis() / 1000L
