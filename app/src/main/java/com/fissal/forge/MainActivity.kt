@@ -32,8 +32,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -52,6 +54,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -85,6 +88,7 @@ import com.fissal.forge.ui.screens.QueueScreen
 import com.fissal.forge.ui.screens.SampleLabScreen
 import com.fissal.forge.ui.screens.SettingsScreen
 import com.fissal.forge.ui.screens.StudioEditorScreen
+import com.fissal.forge.ui.screens.universe.UniverseScreen
 import com.fissal.forge.ui.theme.AmberActive
 import com.fissal.forge.ui.theme.AnvilGunmetal
 import com.fissal.forge.ui.theme.ArcRelayCyan
@@ -140,6 +144,17 @@ class MainActivity : ComponentActivity() {
                 val checkingServiceId by viewModel.checkingServiceId.collectAsState()
                 val authPrompt by viewModel.authPrompt.collectAsState()
                 val deviceCapabilities = viewModel.deviceCapabilities
+                val relayConnection by viewModel.relayConnection.collectAsState()
+                val relayRuntimeStatus by viewModel.relayRuntimeStatus.collectAsState()
+                val universeProjects by viewModel.universeProjects.collectAsState()
+                val activeUniverseProjectId by viewModel.activeUniverseProjectId.collectAsState()
+                val activeUniverseEntities by viewModel.activeUniverseEntities.collectAsState()
+                val activeUniverseShots by viewModel.activeUniverseShots.collectAsState()
+                val remoteForgeJobs by viewModel.remoteForgeJobs.collectAsState()
+                val activeCopilotThread by viewModel.activeCopilotThread.collectAsState()
+                val polishPreview by viewModel.polishPreview.collectAsState()
+                val isUniverseBusy by viewModel.isUniverseBusy.collectAsState()
+                var pendingSendJobIdToUniverse by remember { mutableStateOf<String?>(null) }
 
                 val snackbarHostState = remember { SnackbarHostState() }
 
@@ -406,6 +421,7 @@ class MainActivity : ComponentActivity() {
                                             Text(
                                                 text = when (selectedTab) {
                                                     MainTab.FORGE -> if (isDownloadWorkspaceOpen) "Download Media" else "Redfur Forge"
+                                                    MainTab.UNIVERSE -> "Fissal Universe"
                                                     MainTab.QUEUE -> "Activity Queue"
                                                     MainTab.SETTINGS -> "Settings"
                                                 },
@@ -417,6 +433,7 @@ class MainActivity : ComponentActivity() {
                                 )
                             },
                             bottomBar = {
+                                val activeRtxCount = remember(remoteForgeJobs) { remoteForgeJobs.count { it.isActive } }
                                 NavigationBar(containerColor = AnvilGunmetal) {
                                     NavigationBarItem(
                                         selected = selectedTab == MainTab.FORGE,
@@ -427,6 +444,34 @@ class MainActivity : ComponentActivity() {
                                             selectedIconColor = EmberFlame,
                                             selectedTextColor = EmberFlame,
                                             indicatorColor = FurnaceCard,
+                                            unselectedIconColor = MutedSteel,
+                                            unselectedTextColor = MutedSteel
+                                        )
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == MainTab.UNIVERSE,
+                                        onClick = { viewModel.selectTab(MainTab.UNIVERSE) },
+                                        icon = {
+                                            BadgedBox(
+                                                badge = {
+                                                    if (activeRtxCount > 0) {
+                                                        Badge(
+                                                            containerColor = ArcRelayCyan,
+                                                            contentColor = ObsidianBg
+                                                        ) {
+                                                            Text(activeRtxCount.toString())
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                Icon(Icons.Rounded.Hub, contentDescription = null)
+                                            }
+                                        },
+                                        label = { Text("Universe") },
+                                        colors = NavigationBarItemDefaults.colors(
+                                            selectedIconColor = ArcRelayCyan,
+                                            selectedTextColor = ArcRelayCyan,
+                                            indicatorColor = RelaySurface,
                                             unselectedIconColor = MutedSteel,
                                             unselectedTextColor = MutedSteel
                                         )
@@ -490,6 +535,7 @@ class MainActivity : ComponentActivity() {
                                     jobs = jobs,
                                     metrics = metrics,
                                     isUpdatingYtDlp = isUpdatingYtDlp,
+                                    remoteForgeJobs = remoteForgeJobs,
                                     onOpenQueueClick = { viewModel.selectTab(MainTab.QUEUE) },
                                     onCancelAll = viewModel::cancelAllJobs,
                                     onRemovePlaylistGroup = viewModel::removePlaylistGroup
@@ -533,6 +579,36 @@ class MainActivity : ComponentActivity() {
                                             },
                                             onPromptSignInForChip = viewModel::promptSignInForChip
                                         )
+                                        MainTab.UNIVERSE -> UniverseScreen(
+                                            connection = relayConnection,
+                                            runtimeStatus = relayRuntimeStatus,
+                                            projects = universeProjects,
+                                            activeProjectId = activeUniverseProjectId,
+                                            entities = activeUniverseEntities,
+                                            shots = activeUniverseShots,
+                                            remoteJobs = remoteForgeJobs,
+                                            copilotThread = activeCopilotThread,
+                                            polishPreview = polishPreview,
+                                            isBusy = isUniverseBusy,
+                                            authBearerToken = viewModel.currentRelayBearerToken(),
+                                            assetThumbUrl = viewModel::relayAssetThumbUrl,
+                                            assetFileUrl = viewModel::relayAssetFileUrl,
+                                            onConnectPairingLink = viewModel::connectRelayViaPairingLink,
+                                            onConnectPinLogin = viewModel::connectRelayViaPin,
+                                            onSyncNow = viewModel::syncUniverseNow,
+                                            onSelectProject = viewModel::selectUniverseProject,
+                                            onCreateProject = viewModel::createUniverseProject,
+                                            onCreateEntity = viewModel::createUniverseEntity,
+                                            onSaveEntity = viewModel::saveUniverseEntity,
+                                            onEntityRender = viewModel::submitEntityRender,
+                                            onComposeShot = viewModel::composeUniverseShot,
+                                            onPolishPrompt = viewModel::polishUniversePrompt,
+                                            onDismissPolish = viewModel::dismissPolishPreview,
+                                            onSendDirectorMessage = viewModel::sendDirectorMessage,
+                                            onExecuteCopilotPlan = viewModel::executeCopilotPlan,
+                                            onOpenRemoteAssetInLocalStudio = viewModel::openRemoteAssetInLocalStudio,
+                                            onCancelRemoteJob = viewModel::cancelRemoteForgeJob
+                                        )
                                         MainTab.QUEUE -> QueueScreen(
                                             jobs = jobs,
                                             metrics = metrics,
@@ -547,7 +623,9 @@ class MainActivity : ComponentActivity() {
                                             onRemovePlaylistGroup = viewModel::removePlaylistGroup,
                                             onRetryPlaylistGroup = viewModel::retryPlaylistGroup,
                                             onCancelAll = viewModel::cancelAllJobs,
-                                            onClearFinished = viewModel::clearFinishedJobs
+                                            onClearFinished = viewModel::clearFinishedJobs,
+                                            isRelayConnected = relayConnection != null,
+                                            onSendJobToUniverse = { jobId -> pendingSendJobIdToUniverse = jobId }
                                         )
                                         MainTab.SETTINGS -> SettingsScreen(
                                             settings = settings,
@@ -572,11 +650,45 @@ class MainActivity : ComponentActivity() {
                                             onRemoveSiteConnection = viewModel::removeSiteConnection,
                                             onUpdateSettings = viewModel::updateSettings,
                                             onUpdateYtDlp = viewModel::updateYtDlp,
-                                            onClearCache = viewModel::clearCache
+                                            onClearCache = viewModel::clearCache,
+                                            relayConnection = relayConnection,
+                                            onOpenRelaySetup = { viewModel.selectTab(MainTab.UNIVERSE) },
+                                            onDisconnectRelay = viewModel::disconnectRelay
                                         )
                                     }
                                 }
                             }
+                        }
+
+                        pendingSendJobIdToUniverse?.let { targetJobId ->
+                            AlertDialog(
+                                onDismissRequest = { pendingSendJobIdToUniverse = null },
+                                title = { Text("Send File to Fissal Universe") },
+                                text = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (universeProjects.isEmpty()) {
+                                            Text("No cached Universes yet. Open the Universe tab to sync or create one first.")
+                                        } else {
+                                            Text("Choose the destination Universe project:")
+                                            universeProjects.forEach { proj ->
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        viewModel.sendCompletedJobToUniverse(targetJobId, proj.id, null, null)
+                                                        pendingSendJobIdToUniverse = null
+                                                    },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Text(proj.name)
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                confirmButton = {},
+                                dismissButton = {
+                                    TextButton(onClick = { pendingSendJobIdToUniverse = null }) { Text("Cancel") }
+                                }
+                            )
                         }
 
                         if (authPrompt != null && activeAuthWebViewSession == null) {

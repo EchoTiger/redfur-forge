@@ -19,6 +19,7 @@ import com.fissal.forge.domain.model.VideoCodecChoice
 
 enum class MainTab {
     FORGE,
+    UNIVERSE,
     QUEUE,
     SETTINGS
 }

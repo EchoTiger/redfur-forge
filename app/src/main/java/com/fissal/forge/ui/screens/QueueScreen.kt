@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
@@ -183,7 +184,9 @@ fun QueueScreen(
     onRemovePlaylistGroup: (String) -> Unit,
     onRetryPlaylistGroup: (String) -> Unit,
     onCancelAll: () -> Unit,
-    onClearFinished: () -> Unit
+    onClearFinished: () -> Unit,
+    isRelayConnected: Boolean = false,
+    onSendJobToUniverse: ((String) -> Unit)? = null
 ) {
     var activeFilter by rememberSaveable { mutableStateOf(QueueFilter.ALL) }
     val context = LocalContext.current
@@ -366,6 +369,9 @@ fun QueueScreen(
                             }
                         },
                         onForge = { onForgeJob(entry.job.id) },
+                        onSendToUniverse = if (isRelayConnected && onSendJobToUniverse != null) {
+                            { onSendJobToUniverse(entry.job.id) }
+                        } else null,
                         onCancel = { onCancelJob(entry.job.id) },
                         onRetry = { onRetryJob(entry.job.id) },
                         onRemove = { onRemoveJob(entry.job.id) }
@@ -641,6 +647,7 @@ private fun PlaylistTrackJobRow(
     onCopy: () -> Unit,
     onShare: () -> Unit,
     onForge: () -> Unit,
+    onSendToUniverse: (() -> Unit)? = null,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit
@@ -832,6 +839,7 @@ private fun StandaloneJobCard(
     onCopy: () -> Unit,
     onShare: () -> Unit,
     onForge: () -> Unit,
+    onSendToUniverse: (() -> Unit)? = null,
     onCancel: () -> Unit,
     onRetry: () -> Unit,
     onRemove: () -> Unit
@@ -974,6 +982,21 @@ private fun StandaloneJobCard(
                                 Icon(Icons.Rounded.Tune, contentDescription = null, modifier = Modifier.size(16.dp), tint = EmberFlame)
                                 Spacer(Modifier.width(5.dp))
                                 Text("Convert / Compress", style = MaterialTheme.typography.labelMedium, color = EmberFlame)
+                            }
+                            if (onSendToUniverse != null) {
+                                OutlinedButton(
+                                    onClick = onSendToUniverse,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    border = BorderStroke(1.dp, ArcRelayCyan.copy(alpha = 0.65f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = ArcRelayCyan.copy(alpha = 0.12f),
+                                        contentColor = ArcRelayCyan
+                                    )
+                                ) {
+                                    Icon(Icons.Rounded.Hub, contentDescription = null, modifier = Modifier.size(16.dp), tint = ArcRelayCyan)
+                                    Spacer(Modifier.width(5.dp))
+                                    Text("To Universe", style = MaterialTheme.typography.labelMedium, color = ArcRelayCyan)
+                                }
                             }
                             OutlinedButton(
                                 onClick = onCopy,

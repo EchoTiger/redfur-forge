@@ -260,8 +260,8 @@ android {
         applicationId = "com.fissal.forge"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20102
-        versionName = "2.1.2"
+        versionCode = 30000
+        versionName = "3.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

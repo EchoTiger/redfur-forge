@@ -15,6 +15,9 @@ import com.fissal.forge.engine.NativeBinaryManager
 import com.fissal.forge.engine.SampleFrameEngine
 import com.fissal.forge.engine.YtDlpEngine
 import com.fissal.forge.pipeline.PipelineOrchestrator
+import com.fissal.forge.relay.FissalForgeApiClient
+import com.fissal.forge.relay.RelayAuthVault
+import com.fissal.forge.relay.UniverseSyncRepository
 import com.fissal.forge.update.AppUpdateManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +57,12 @@ class ForgeApplication : Application() {
         private set
     lateinit var orchestrator: PipelineOrchestrator
         private set
+    lateinit var relayAuthVault: RelayAuthVault
+        private set
+    lateinit var fissalForgeApi: FissalForgeApiClient
+        private set
+    lateinit var universeRepository: UniverseSyncRepository
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -61,6 +70,9 @@ class ForgeApplication : Application() {
         database = ForgeDatabase.getInstance(this)
         settingsRepository = ForgeSettingsRepository(this)
         siteAuthVault = SiteAuthVault(this)
+        relayAuthVault = RelayAuthVault(this)
+        fissalForgeApi = FissalForgeApiClient(relayAuthVault)
+        universeRepository = UniverseSyncRepository(database.universeDao(), relayAuthVault, fissalForgeApi)
         binaryManager = NativeBinaryManager(this)
         probeEngine = MediaProbeEngine(this, binaryManager)
         imageRawEngine = ImageRawEngine(this, deviceCapabilities)

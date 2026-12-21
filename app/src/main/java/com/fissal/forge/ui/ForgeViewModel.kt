@@ -10,9 +10,22 @@ import com.fissal.forge.ForgeApplication
 import com.fissal.forge.auth.ConnectedServiceSummary
 import com.fissal.forge.auth.CredentialRedactor
 import com.fissal.forge.auth.ServiceDescriptor
+import com.fissal.forge.data.local.CachedEntityEntity
+import com.fissal.forge.data.local.CachedProjectEntity
+import com.fissal.forge.data.local.CachedShotEntity
 import com.fissal.forge.data.local.ForgeJobEntity
 import com.fissal.forge.data.local.FormatPresetEntity
 import com.fissal.forge.data.local.JobStatus
+import com.fissal.forge.data.local.RemoteForgeJobEntity
+import com.fissal.forge.relay.CopilotThreadDto
+import com.fissal.forge.relay.PolishPromptResponseDto
+import com.fissal.forge.relay.RelayConnectionSummary
+import com.fissal.forge.relay.RelayRuntimeStatus
+import com.fissal.forge.relay.VisualBibleDto
+import com.fissal.forge.relay.VoiceProfileDto
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import com.fissal.forge.data.settings.ForgeSettings
 import com.fissal.forge.domain.logic.DeviceCapabilityReport
 import com.fissal.forge.domain.logic.ParsedUrlItem
@@ -60,6 +73,36 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     private val siteAuthVault = app.siteAuthVault
     private val binaryManager = app.binaryManager
     private val appUpdateManager = app.appUpdateManager
+    private val universeRepo = app.universeRepository
+
+    val relayConnection: StateFlow<RelayConnectionSummary?> = universeRepo.connectionFlow
+    val relayRuntimeStatus: StateFlow<RelayRuntimeStatus> = universeRepo.runtimeStatus
+    val universeProjects: StateFlow<List<CachedProjectEntity>> = universeRepo.projectsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val remoteForgeJobs: StateFlow<List<RemoteForgeJobEntity>> = universeRepo.remoteJobsFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _activeUniverseProjectId = MutableStateFlow<String?>(null)
+    val activeUniverseProjectId: StateFlow<String?> = _activeUniverseProjectId.asStateFlow()
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeUniverseEntities: StateFlow<List<CachedEntityEntity>> = _activeUniverseProjectId
+        .flatMapLatest { pid -> if (pid.isNullOrBlank()) flowOf(emptyList()) else universeRepo.observeEntities(pid) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val activeUniverseShots: StateFlow<List<CachedShotEntity>> = _activeUniverseProjectId
+        .flatMapLatest { pid -> if (pid.isNullOrBlank()) flowOf(emptyList()) else universeRepo.observeShots(pid) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    private val _activeCopilotThread = MutableStateFlow<CopilotThreadDto?>(null)
+    val activeCopilotThread: StateFlow<CopilotThreadDto?> = _activeCopilotThread.asStateFlow()
+
+    private val _polishPreview = MutableStateFlow<PolishPromptResponseDto?>(null)
+    val polishPreview: StateFlow<PolishPromptResponseDto?> = _polishPreview.asStateFlow()
+
+    private val _isUniverseBusy = MutableStateFlow(false)
+    val isUniverseBusy: StateFlow<Boolean> = _isUniverseBusy.asStateFlow()
 
     val deviceCapabilities: DeviceCapabilityReport = app.deviceCapabilities
 
@@ -603,6 +646,271 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
     fun dismissUpdateBanner(tagName: String) {
         viewModelScope.launch {
             settingsRepo.update { it.copy(dismissedUpdateTag = tagName) }
+        }
+    }
+
+    // --- Fissal Forge Relay & Universe Studio Integration ---
+
+    fun currentRelayBearerToken(): String? = universeRepo.authVault.currentBearerToken()
+    fun relayAssetThumbUrl(assetId: String): String = universeRepo.api.assetThumbUrl(assetId)
+    fun relayAssetFileUrl(assetId: String): String = universeRepo.api.assetFileUrl(assetId)
+
+    fun connectRelayViaPairingLink(baseUrl: String, pairLink: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                val deviceName = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim()
+                val res = universeRepo.api.redeemPairingLink(baseUrl, pairLink, deviceName)
+                res.onSuccess { summary ->
+                    showBanner("Connected to Fissal Forge as ${summary.displayName}!")
+                    universeRepo.syncBootstrap(probeRtx = true)
+                }.onFailure { err ->
+                    showBanner("Pairing failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}")
+                }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun connectRelayViaPin(baseUrl: String, identifier: String, passcode: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                val res = universeRepo.api.loginWithPin(baseUrl, identifier, passcode)
+                res.onSuccess { summary ->
+                    showBanner("Signed in to Fissal Forge as ${summary.displayName}!")
+                    universeRepo.syncBootstrap(probeRtx = true)
+                }.onFailure { err ->
+                    showBanner("Sign-in failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 140)}")
+                }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun disconnectRelay() {
+        viewModelScope.launch {
+            universeRepo.disconnectAndClearCache()
+            _activeUniverseProjectId.value = null
+            _activeCopilotThread.value = null
+            showBanner("Disconnected Fissal Forge Relay & wiped Keystore token")
+        }
+    }
+
+    fun syncUniverseNow() {
+        viewModelScope.launch {
+            universeRepo.syncBootstrap(probeRtx = true)
+            val pid = _activeUniverseProjectId.value
+            if (!pid.isNullOrBlank()) {
+                universeRepo.syncProjectDetail(pid)
+                universeRepo.api.listCopilotThreads(pid).onSuccess { list ->
+                    _activeCopilotThread.value = list.firstOrNull()
+                }
+            }
+        }
+    }
+
+    fun selectUniverseProject(projectId: String?) {
+        _activeUniverseProjectId.value = projectId
+        _activeCopilotThread.value = null
+        if (!projectId.isNullOrBlank()) {
+            viewModelScope.launch {
+                universeRepo.syncProjectDetail(projectId)
+                universeRepo.api.listCopilotThreads(projectId).onSuccess { list ->
+                    _activeCopilotThread.value = list.firstOrNull()
+                }
+            }
+        }
+    }
+
+    fun createUniverseProject(name: String, description: String, visibility: String, artStyle: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.createProject(name, description, visibility, artStyle)
+                    .onSuccess { proj ->
+                        showBanner("Created Universe \"${proj.name}\"")
+                        selectUniverseProject(proj.id)
+                    }
+                    .onFailure { err -> showBanner("Create failed: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun createUniverseEntity(projectId: String, type: String, name: String, summary: String, traits: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.createEntity(projectId, type, name, summary, traits)
+                    .onSuccess { ent -> showBanner("Added @${ent.handle}") }
+                    .onFailure { err -> showBanner("Entity error: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun saveUniverseEntity(
+        entity: CachedEntityEntity,
+        name: String,
+        summary: String,
+        visualBible: VisualBibleDto,
+        voiceProfile: VoiceProfileDto
+    ) {
+        viewModelScope.launch {
+            val synced = universeRepo.saveEntityOfflineFirst(entity, name, summary, visualBible, voiceProfile)
+            showBanner(if (synced) "Saved @${entity.handle} to Relay" else "Saved @${entity.handle} offline (will sync)")
+        }
+    }
+
+    fun submitEntityRender(
+        projectId: String,
+        entityId: String,
+        modality: String,
+        role: String,
+        prompt: String,
+        sourceAssetId: String?,
+        allowCloud: Boolean
+    ) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.submitEntityRender(projectId, entityId, modality, role, prompt, sourceAssetId, allowCloud)
+                    .onSuccess { job ->
+                        showBanner(if (job.status == "queued_for_wake") "Queued for RTX wake!" else "Dispatched $modality to RTX 5070 Ti")
+                    }
+                    .onFailure { err -> showBanner("Render failed: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun composeUniverseShot(
+        projectId: String,
+        title: String,
+        prompt: String,
+        groundedIds: List<String>,
+        aspect: String,
+        allowCloud: Boolean
+    ) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.submitComposedShot(projectId, title, prompt, groundedIds, aspect, allowCloud)
+                    .onSuccess { job ->
+                        showBanner(if (job.status == "queued_for_wake") "Shot queued for RTX wake!" else "Forging grounded shot on RTX 5070 Ti!")
+                    }
+                    .onFailure { err -> showBanner("Compose failed: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun polishUniversePrompt(projectId: String?, entityIds: List<String>, modality: String, prompt: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.api.polishPrompt(projectId, entityIds, modality, prompt)
+                    .onSuccess { res ->
+                        if (res.ok) _polishPreview.value = res
+                        else showBanner("Polish error: ${res.error ?: "Unknown"}")
+                    }
+                    .onFailure { err -> showBanner("Polish failed: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun dismissPolishPreview() {
+        _polishPreview.value = null
+    }
+
+    fun sendDirectorMessage(projectId: String?, message: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.api.sendDirectorMessage(_activeCopilotThread.value?.id, projectId, message)
+                    .onSuccess { thr -> _activeCopilotThread.value = thr }
+                    .onFailure { err -> showBanner("Fissal Director error: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun executeCopilotPlan(planId: String, threadId: String, mode: String, allowCloud: Boolean) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.api.executeCopilotPlan(planId, threadId, mode, allowCloud)
+                    .onSuccess { plan ->
+                        showBanner("Blueprint ${plan.status}")
+                        syncUniverseNow()
+                    }
+                    .onFailure { err -> showBanner("Plan error: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun cancelRemoteForgeJob(jobId: String) {
+        viewModelScope.launch {
+            universeRepo.api.cancelRenderJob(jobId)
+            universeRepo.syncBootstrap(probeRtx = false)
+        }
+    }
+
+    fun openRemoteAssetInLocalStudio(assetId: String, suggestedExt: String) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                val safeExt = if (suggestedExt.startsWith(".")) suggestedExt else ".$suggestedExt"
+                val dest = File(File(app.cacheDir, "relay_handoff"), "${assetId}$safeExt")
+                universeRepo.api.downloadAssetToFile(assetId, dest)
+                    .onSuccess { downloaded ->
+                        val uri = FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", downloaded)
+                        openStudioForUris(listOf(uri), fromShareIntent = false)
+                    }
+                    .onFailure { err -> showBanner("Download to Studio failed: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun sendCompletedJobToUniverse(jobId: String, projectId: String, entityId: String?, bindAs: String?) {
+        viewModelScope.launch {
+            val job = jobs.value.firstOrNull { it.id == jobId } ?: return@launch
+            val path = job.outputPath
+            if (path.isNullOrBlank()) {
+                showBanner("Output file is no longer cached locally")
+                return@launch
+            }
+            val file = File(path)
+            if (!file.exists()) {
+                showBanner("Output file missing on device")
+                return@launch
+            }
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.sendLocalFileToProject(file, projectId, entityId, bindAs)
+                    .onSuccess {
+                        showBanner("Sent ${file.name} to Fissal Universe!")
+                    }
+                    .onFailure { err ->
+                        showBanner("Upload failed: ${CredentialRedactor.sanitizeDiagnostic(err.message, 120)}")
+                    }
+            } finally {
+                _isUniverseBusy.value = false
+            }
         }
     }
 }

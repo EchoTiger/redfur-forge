@@ -55,6 +55,7 @@ import androidx.compose.ui.unit.dp
 import com.fissal.forge.auth.ConnectedServiceSummary
 import com.fissal.forge.auth.ServiceCatalog
 import com.fissal.forge.auth.ServiceDescriptor
+import com.fissal.forge.relay.RelayConnectionSummary
 import kotlinx.coroutines.delay
 import com.fissal.forge.data.settings.ForgeSettings
 import com.fissal.forge.domain.logic.DeviceCapabilityReport
@@ -114,6 +115,9 @@ fun SettingsScreen(
     onUpdateSettings: ((ForgeSettings) -> ForgeSettings) -> Unit,
     onUpdateYtDlp: (nightly: Boolean) -> Unit,
     onClearCache: () -> Unit,
+    relayConnection: RelayConnectionSummary? = null,
+    onOpenRelaySetup: () -> Unit = {},
+    onDisconnectRelay: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -146,6 +150,38 @@ fun SettingsScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+        // 0. Optional Fissal Forge Relay Link
+        SettingsDomainCard(
+            title = "Fissal Forge Relay (Optional)",
+            subtitle = "Link your ech-o.net account to sync Universe Projects, RTX 5070 Ti renders, and Fissal Co-Pilot. Offline Redfur Forge never requires a server.",
+            domain = EngineDomain.RELAY,
+            pillLabel = if (relayConnection != null) "Connected" else "Offline Mode",
+            isActive = relayConnection != null
+        ) {
+            if (relayConnection != null) {
+                Text(
+                    text = "Connected as ${relayConnection.displayName} (${relayConnection.role}) • ${relayConnection.baseUrl}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = EmeraldSuccess
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = onOpenRelaySetup) { Text("Open Universe") }
+                    OutlinedButton(onClick = onDisconnectRelay) { Text("Disconnect & Wipe Token", color = CoralError) }
+                }
+            } else {
+                Text(
+                    text = "Not connected — running in 100% standalone offline mode.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SecundaSilver
+                )
+                RelayPrimaryButton(
+                    onClick = onOpenRelaySetup,
+                    text = "Connect to Fissal Forge Relay",
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
         // 1. App Updates (GitHub Releases)
         SettingsDomainCard(
             title = "App Updates",

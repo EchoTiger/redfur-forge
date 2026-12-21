@@ -49,6 +49,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.fissal.forge.data.local.ForgeJobEntity
 import com.fissal.forge.data.local.JobStatus
+import com.fissal.forge.data.local.RemoteForgeJobEntity
 import com.fissal.forge.domain.model.LinkResolveState
 import com.fissal.forge.domain.model.ResolvedLinkChipItem
 import com.fissal.forge.pipeline.OrchestratorMetrics
@@ -83,6 +84,7 @@ fun WorkflowViewportDock(
     onOpenQueueClick: () -> Unit,
     onCancelAll: () -> Unit,
     onRemovePlaylistGroup: (String) -> Unit,
+    remoteForgeJobs: List<RemoteForgeJobEntity> = emptyList(),
     modifier: Modifier = Modifier
 ) {
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -93,12 +95,13 @@ fun WorkflowViewportDock(
     val activeProcessing = jobs.count { it.statusEnum == JobStatus.PROCESSING }
     val queuedCount = jobs.count { it.statusEnum == JobStatus.QUEUED }
     val completedCount = jobs.count { it.statusEnum == JobStatus.COMPLETED }
+    val activeRemoteRtx = remember(remoteForgeJobs) { remoteForgeJobs.count { it.isActive } }
 
     val activeJobs = remember(jobs) { jobs.filter { it.isActive } }
-    val isEngineBusy = metrics.totalActiveJobs > 0 || resolvingCount > 0 || isUpdatingYtDlp
+    val isEngineBusy = metrics.totalActiveJobs > 0 || activeRemoteRtx > 0 || resolvingCount > 0 || isUpdatingYtDlp
 
     val dockDomain = when {
-        activeProcessing > 0 -> EngineDomain.FORGE
+        activeProcessing > 0 || activeRemoteRtx > 0 -> EngineDomain.FORGE
         activeDownloading > 0 || resolvingCount > 0 || isUpdatingYtDlp -> EngineDomain.RELAY
         else -> EngineDomain.DELIVERY
     }
@@ -123,11 +126,12 @@ fun WorkflowViewportDock(
     }
 
     val summaryText = when {
-        metrics.totalActiveJobs > 0 -> buildString {
+        metrics.totalActiveJobs > 0 || activeRemoteRtx > 0 -> buildString {
             val parts = mutableListOf<String>()
             if (activeDownloading > 0) parts += "$activeDownloading downloading"
             if (activeProcessing > 0) parts += "$activeProcessing processing"
             if (queuedCount > 0) parts += "$queuedCount queued"
+            if (activeRemoteRtx > 0) parts += "$activeRemoteRtx RTX forging"
             if (parts.isEmpty()) parts += "${metrics.totalActiveJobs} active"
             append(parts.joinToString(" • "))
         }
@@ -210,7 +214,10 @@ fun WorkflowViewportDock(
                     border = BorderStroke(1.dp, SlateOutline)
                 ) {
                     Text(
-                        text = "DL ${metrics.activeNetworkCount}/${metrics.maxNetworkSlots} • FG ${metrics.activeComputeSlotsUsed}/${metrics.maxComputeSlots}",
+                        text = buildString {
+                            append("DL ${metrics.activeNetworkCount}/${metrics.maxNetworkSlots} • FG ${metrics.activeComputeSlotsUsed}/${metrics.maxComputeSlots}")
+                            if (activeRemoteRtx > 0) append(" • RTX $activeRemoteRtx")
+                        },
                         style = ForgeReadoutStyle,
                         color = if (isEngineBusy) accentColor else SecundaSilver,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
