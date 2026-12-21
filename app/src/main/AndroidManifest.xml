@@ -38,6 +38,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
+            <!-- 1-Tap Fissal Forge Relay Pairing Deep Link (redfurforge://pair?token=...&baseUrl=...) -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="redfurforge"
+                    android:host="pair" />
+            </intent-filter>
+
             <!-- Share URL(s) or text snippets directly into batch downloader -->
             <intent-filter android:label="@string/share_label_forge">
                 <action android:name="android.intent.action.SEND" />

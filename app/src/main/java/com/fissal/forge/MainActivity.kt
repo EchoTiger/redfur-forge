@@ -76,6 +76,8 @@ import com.fissal.forge.auth.ServiceCatalog
 import com.fissal.forge.auth.ServiceDescriptor
 import com.fissal.forge.domain.model.MediaKind
 import com.fissal.forge.domain.model.PipelineSpec
+import com.fissal.forge.relay.FissalForgeApiClient
+import com.fissal.forge.relay.RelayAuthVault
 import com.fissal.forge.ui.ForgeViewModel
 import com.fissal.forge.ui.MainTab
 import com.fissal.forge.ui.components.AuthRequiredPromptDialog
@@ -788,6 +790,26 @@ class MainActivity : ComponentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         when (intent.action) {
+            Intent.ACTION_VIEW -> {
+                val dataUri = intent.data
+                if (dataUri != null &&
+                    dataUri.scheme.equals("redfurforge", ignoreCase = true) &&
+                    dataUri.host.equals("pair", ignoreCase = true)
+                ) {
+                    val parsed = FissalForgeApiClient.parsePairingInput(
+                        dataUri.toString(),
+                        RelayAuthVault.DEFAULT_FORGE_BASE_URL
+                    )
+                    viewModel.dismissSampleLabForNavigation()
+                    viewModel.closeStudioSession()
+                    viewModel.selectTab(MainTab.UNIVERSE)
+                    if (parsed.second.isNotBlank()) {
+                        viewModel.connectRelayViaPairingLink(parsed.first, parsed.second)
+                    } else {
+                        viewModel.showBanner("Pairing link was missing its token. Tap Open ech-o.net/pair to try again.")
+                    }
+                }
+            }
             Intent.ACTION_SEND -> {
                 val streamUri = extractStreamUri(intent)
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)

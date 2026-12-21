@@ -2,7 +2,9 @@ package com.fissal.forge
 
 import com.fissal.forge.auth.CredentialRedactor
 import com.fissal.forge.data.local.RemoteForgeJobEntity
+import com.fissal.forge.relay.FissalForgeApiClient
 import com.fissal.forge.relay.ForgeBootstrapDto
+import com.fissal.forge.relay.PairRedeemResponseDto
 import com.fissal.forge.relay.PolishPromptResponseDto
 import com.fissal.forge.relay.RelayAuthVault
 import kotlinx.serialization.json.Json
@@ -81,5 +83,30 @@ class FissalForgeRelayTest {
         assertTrue(base.copy(status = "running").isActive)
         assertFalse(base.copy(status = "completed").isActive)
         assertFalse(base.copy(status = "failed").isActive)
+    }
+
+    @Test
+    fun parsePairingInputExtractsTokenAndBaseUrlFromDeepLinksAndWebUrls() {
+        val tok = "abcdefghijklmnopqrstuvwxyz0123456789ABCD"
+        val deep = FissalForgeApiClient.parsePairingInput(
+            "redfurforge://pair?token=$tok&baseUrl=https%3A%2F%2Fforge.ech-o.net"
+        )
+        assertEquals("https://forge.ech-o.net", deep.first)
+        assertEquals(tok, deep.second)
+
+        val web = FissalForgeApiClient.parsePairingInput("https://ech-o.net/pair/$tok")
+        assertEquals("https://forge.ech-o.net", web.first)
+        assertEquals(tok, web.second)
+
+        val raw = FissalForgeApiClient.parsePairingInput(tok)
+        assertEquals(tok, raw.second)
+    }
+
+    @Test
+    fun pairRedeemResponseDecodesStructuredGatewayErrorObject() {
+        val raw = """{"ok":false,"error":{"code":"REDEEM_FAILED","message":"This pairing link has expired."}}"""
+        val parsed = json.decodeFromString<PairRedeemResponseDto>(raw)
+        assertFalse(parsed.ok)
+        assertEquals("This pairing link has expired.", parsed.errorMessage())
     }
 }

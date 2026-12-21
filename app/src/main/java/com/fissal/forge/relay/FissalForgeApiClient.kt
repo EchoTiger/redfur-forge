@@ -35,8 +35,13 @@ class FissalForgeApiClient(private val authVault: RelayAuthVault) {
         deviceName: String
     ): Result<RelayConnectionSummary> = withContext(Dispatchers.IO) {
         runCatching {
-            val base = RelayAuthVault.normalizeBaseUrl(gatewayBaseUrl)
+            val (resolvedBase, cleanToken) = parsePairingInput(rawPairLinkOrToken, gatewayBaseUrl)
+            if (cleanToken.isBlank()) {
+                error("Paste a valid pairing link or tap Open ech-o.net/pair first.")
+            }
+            val base = RelayAuthVault.normalizeBaseUrl(resolvedBase)
             val payload = buildJsonObject {
+                put("token", cleanToken)
                 put("pairUrl", rawPairLinkOrToken.trim())
                 put("deviceName", deviceName.take(80))
             }
@@ -44,7 +49,7 @@ class FissalForgeApiClient(private val authVault: RelayAuthVault) {
             val parsed = json.decodeFromString<PairRedeemResponseDto>(raw)
             val data = parsed.data
             if (!parsed.ok || data == null || data.token.isBlank()) {
-                error(parsed.error ?: "Pairing link rejected")
+                error(parsed.errorMessage() ?: "Pairing link rejected")
             }
             authVault.saveSession(
                 baseUrl = data.forgeBaseUrl.ifBlank { base },
@@ -396,11 +401,30 @@ class FissalForgeApiClient(private val authVault: RelayAuthVault) {
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
             val text = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
-            if (code == 401) error("Session expired or revoked — reconnect in Settings")
+            if (code == 401 && !bearer.isNullOrBlank()) error("Session expired or revoked — reconnect in Settings")
             if (text.isBlank() && code !in 200..299) error("HTTP $code")
             return text
         } finally {
             conn.disconnect()
+        }
+    }
+
+    companion object {
+        private val QUERY_TOKEN_REGEX = Regex("""[?&]token=([A-Za-z0-9_-]{32,128})(?:&|$)""")
+        private val QUERY_BASE_URL_REGEX = Regex("""[?&]baseUrl=([^&]+)""")
+        private val PATH_TOKEN_REGEX = Regex("""(?:/pair/)?([A-Za-z0-9_-]{32,128})/?$""")
+
+        fun parsePairingInput(rawInput: String, fallbackBaseUrl: String = RelayAuthVault.DEFAULT_FORGE_BASE_URL): Pair<String, String> {
+            val trimmed = rawInput.trim()
+            if (trimmed.isBlank()) return RelayAuthVault.normalizeBaseUrl(fallbackBaseUrl) to ""
+            val queryBase = QUERY_BASE_URL_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { encoded ->
+                runCatching { java.net.URLDecoder.decode(encoded, "UTF-8") }.getOrNull()
+            }?.takeIf { it.isNotBlank() }
+            val resolvedBase = RelayAuthVault.normalizeBaseUrl(queryBase ?: fallbackBaseUrl)
+            val queryTok = QUERY_TOKEN_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+            if (!queryTok.isNullOrBlank()) return resolvedBase to queryTok
+            val pathTok = PATH_TOKEN_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+            return resolvedBase to (pathTok ?: trimmed)
         }
     }
 }

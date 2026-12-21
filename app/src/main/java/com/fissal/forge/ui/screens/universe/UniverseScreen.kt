@@ -1,10 +1,13 @@
 package com.fissal.forge.ui.screens.universe
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -32,8 +35,10 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.OpenInBrowser
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -65,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -780,11 +786,23 @@ private fun RelayConnectOnboarding(
     onConnectPairingLink: (baseUrl: String, pairLink: String) -> Unit,
     onConnectPinLogin: (baseUrl: String, identifier: String, passcode: String) -> Unit
 ) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var usePinLogin by rememberSaveable { mutableStateOf(false) }
+    var showAdvancedUrl by rememberSaveable { mutableStateOf(false) }
     var baseUrl by rememberSaveable { mutableStateOf(RelayAuthVault.DEFAULT_FORGE_BASE_URL) }
     var pairLink by rememberSaveable { mutableStateOf("") }
     var identifier by rememberSaveable { mutableStateOf("echo") }
     var passcode by rememberSaveable { mutableStateOf("") }
+
+    fun derivePairPortalUrl(rawBase: String): String {
+        val norm = RelayAuthVault.normalizeBaseUrl(rawBase)
+        return if (norm.contains("ech-o.net", ignoreCase = true)) {
+            "https://ech-o.net/pair?app=redfur-forge"
+        } else {
+            "${norm.trimEnd('/')}/pair?app=redfur-forge"
+        }
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -800,7 +818,7 @@ private fun RelayConnectOnboarding(
                 border = BorderStroke(1.dp, EmberFlame.copy(alpha = 0.5f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Icon(Icons.Rounded.Hub, contentDescription = null, tint = EmberFlame, modifier = Modifier.size(28.dp))
                         Column {
@@ -809,40 +827,111 @@ private fun RelayConnectOnboarding(
                         }
                     }
                     Text(
-                        "Link your ech-o.net Relay account to unlock RTX 5070 Ti Universe Projects, Grounded Character Reference Sheets, 3D Models, Chatterbox Voices, and Fissal Director Co-Pilot. Offline Redfur Forge downloading & FFmpeg conversion stay 100% standalone even without connecting.",
+                        "Link your ech-o.net account to unlock RTX 5070 Ti Universe Projects, Character Reference Sheets, 3D Models, Voices, and Fissal Director. Offline downloading & FFmpeg tools always stay 100% standalone.",
                         style = MaterialTheme.typography.bodySmall,
                         color = SecundaSilver
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(selected = !usePinLogin, onClick = { usePinLogin = false }, label = { Text("1-Tap Pairing Link") })
+                        FilterChip(selected = !usePinLogin, onClick = { usePinLogin = false }, label = { Text("1-Tap Browser Pair") })
                         FilterChip(selected = usePinLogin, onClick = { usePinLogin = true }, label = { Text("Profile PIN Login") })
                     }
-                    OutlinedTextField(
-                        value = baseUrl,
-                        onValueChange = { baseUrl = it },
-                        label = { Text("Fissal Forge URL") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+
                     if (!usePinLogin) {
-                        OutlinedTextField(
-                            value = pairLink,
-                            onValueChange = { pairLink = it },
-                            label = { Text("Paste ech-o.net/pair/... link or token") },
-                            singleLine = true,
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = SlateSurface,
+                            border = BorderStroke(1.dp, ArcRelayCyan.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
-                        )
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "How 1-Tap Pairing works:",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ArcRelayCyan
+                                )
+                                Text(
+                                    "1. Tap \"Open ech-o.net/pair\" below to open your pairing page in Chrome (sign in with Google or PIN if prompted).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CrispWhite
+                                )
+                                Text(
+                                    "2. Tap \"1-Tap Pair Redfur Forge\" → \"Open & Pair in Redfur Forge\" — you will bounce right back here automatically!",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = CrispWhite
+                                )
+                            }
+                        }
+
                         Button(
+                            onClick = {
+                                val target = derivePairPortalUrl(baseUrl)
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(target)))
+                                }.onFailure {
+                                    Toast.makeText(context, "Could not open browser for $target", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = !isBusy,
+                            colors = ButtonDefaults.buttonColors(containerColor = EmberFlame, contentColor = ObsidianBg),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Rounded.OpenInBrowser, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.size(8.dp))
+                            Text(if (isBusy) "Pairing…" else "Open ech-o.net/pair (1-Tap Pair)")
+                        }
+
+                        HorizontalDivider(color = SlateOutline)
+
+                        Text(
+                            "Or paste a pairing link copied from another device:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SecundaSilver
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            OutlinedTextField(
+                                value = pairLink,
+                                onValueChange = { pairLink = it },
+                                label = { Text("Pairing link or token") },
+                                placeholder = { Text("https://ech-o.net/pair/…") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                                    if (pasted.isNotBlank()) {
+                                        pairLink = pasted
+                                    } else {
+                                        Toast.makeText(context, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                enabled = !isBusy
+                            ) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = "Paste", modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(4.dp))
+                                Text("Paste")
+                            }
+                        }
+                        OutlinedButton(
                             onClick = { onConnectPairingLink(baseUrl, pairLink) },
                             enabled = !isBusy && pairLink.isNotBlank(),
-                            colors = ButtonDefaults.buttonColors(containerColor = ArcRelayCyan, contentColor = ObsidianBg),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.size(6.dp))
-                            Text(if (isBusy) "Pairing…" else "Pair Device Securely (Keystore)")
+                            Text(if (isBusy) "Pairing…" else "Connect with Pasted Link")
                         }
                     } else {
+                        Text(
+                            "Sign in directly inside the app with your household profile ID and PIN/passcode (no browser required).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SecundaSilver
+                        )
                         OutlinedTextField(
                             value = identifier,
                             onValueChange = { identifier = it },
@@ -868,6 +957,26 @@ private fun RelayConnectOnboarding(
                             Spacer(Modifier.size(6.dp))
                             Text(if (isBusy) "Signing In…" else "Sign In to Fissal Relay")
                         }
+                    }
+
+                    TextButton(
+                        onClick = { showAdvancedUrl = !showAdvancedUrl },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text(
+                            if (showAdvancedUrl) "Hide Server URL" else "Server: $baseUrl (Change)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MutedSteel
+                        )
+                    }
+                    if (showAdvancedUrl) {
+                        OutlinedTextField(
+                            value = baseUrl,
+                            onValueChange = { baseUrl = it },
+                            label = { Text("Fissal Forge Server URL") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
                     }
                 }
             }

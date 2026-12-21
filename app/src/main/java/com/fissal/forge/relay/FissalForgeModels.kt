@@ -2,6 +2,10 @@ package com.fissal.forge.relay
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 
 @Serializable
 data class WorldBibleDto(
@@ -189,8 +193,19 @@ data class CopilotThreadDto(
 data class PairRedeemResponseDto(
     val ok: Boolean = false,
     val data: PairRedeemDataDto? = null,
-    val error: String? = null
-)
+    val error: JsonElement? = null
+) {
+    fun errorMessage(): String? {
+        val el = error ?: return null
+        return when (el) {
+            is JsonPrimitive -> el.contentOrNull
+            is JsonObject -> (el["message"] as? JsonPrimitive)?.contentOrNull
+                ?: (el["error"] as? JsonPrimitive)?.contentOrNull
+                ?: el.toString()
+            else -> el.toString()
+        }
+    }
+}
 
 @Serializable
 data class PairRedeemDataDto(
