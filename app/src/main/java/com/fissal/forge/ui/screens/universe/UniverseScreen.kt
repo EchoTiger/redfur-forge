@@ -108,6 +108,7 @@ import com.fissal.forge.ui.theme.SlateOutline
 import com.fissal.forge.ui.theme.SlateSurface
 import com.fissal.forge.ui.theme.TaskConvertViolet
 import com.fissal.forge.ui.theme.VolcanicObsidian
+import kotlinx.coroutines.delay
 import kotlinx.serialization.json.Json
 
 private enum class ProjectSection(val label: String) {
@@ -143,6 +144,7 @@ fun UniverseScreen(
     onSaveEntity: (CachedEntityEntity, String, String, VisualBibleDto, VoiceProfileDto) -> Unit,
     onEntityRender: (projectId: String, entityId: String, modality: String, role: String, prompt: String, sourceAssetId: String?, allowCloud: Boolean) -> Unit,
     onComposeShot: (projectId: String, title: String, prompt: String, groundedIds: List<String>, aspect: String, allowCloud: Boolean) -> Unit,
+    onRenderExistingShot: (projectId: String, shotId: String, prompt: String, groundedIds: List<String>, aspect: String, allowCloud: Boolean) -> Unit,
     onPolishPrompt: (projectId: String?, entityIds: List<String>, modality: String, prompt: String) -> Unit,
     onDismissPolish: () -> Unit,
     onSendDirectorMessage: (projectId: String?, message: String) -> Unit,
@@ -178,6 +180,16 @@ fun UniverseScreen(
 
     LaunchedEffect(connection.userId) {
         onSyncNow()
+    }
+
+    val hasActiveRemoteJobs = remoteJobs.any { it.isActive }
+    LaunchedEffect(connection.userId, activeProjectId, hasActiveRemoteJobs) {
+        if (hasActiveRemoteJobs) {
+            while (true) {
+                delay(4_000L)
+                onSyncNow()
+            }
+        }
     }
 
     LazyColumn(
@@ -365,6 +377,15 @@ fun UniverseScreen(
                 }
             }
 
+            val projectJobs = remoteJobs
+                .filter { it.projectId == activeProject.id && (it.isActive || it.status == "failed") }
+                .take(3)
+            if (projectJobs.isNotEmpty() && projectSection != ProjectSection.COPILOT) {
+                items(projectJobs, key = { "proj_job_${it.id}" }) { rj ->
+                    RemoteJobCard(rj, onCancel = { onCancelRemoteJob(rj.id) })
+                }
+            }
+
             when (projectSection) {
                 ProjectSection.ENTITIES -> {
                     item(key = "add_entity_row") {
@@ -387,12 +408,19 @@ fun UniverseScreen(
                     }
 
                     items(entities, key = { it.id }) { ent ->
+                        val quickPrompt = remember(ent.id, ent.visualBibleJson, ent.summary) {
+                            val vb = runCatching { bibleJson.decodeFromString<VisualBibleDto>(ent.visualBibleJson) }.getOrDefault(VisualBibleDto())
+                            vb.promptFragment.ifBlank { vb.traits.ifBlank { ent.summary.ifBlank { ent.name } } }
+                        }
                         EntityCard(
                             entity = ent,
                             authBearerToken = authBearerToken,
                             thumbUrl = (ent.primaryImageAssetId ?: ent.refSheetAssetId)?.let(assetThumbUrl),
                             onClick = { editingEntity = ent },
-                            onView3d = { viewing3dEntity = ent }
+                            onView3d = { viewing3dEntity = ent },
+                            onQuickPortrait = if (ent.primaryImageAssetId.isNullOrBlank() && !isBusy) {
+                                { onEntityRender(ent.projectId, ent.id, "image", "portrait", quickPrompt, null, allowCloudFallback) }
+                            } else null
                         )
                     }
                 }
@@ -410,6 +438,7 @@ fun UniverseScreen(
                                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     entities.forEach { ent ->
                                         val selected = ent.id in selectedEntityIds
+                                        val hasVisualRef = !ent.primaryImageAssetId.isNullOrBlank() || !ent.refSheetAssetId.isNullOrBlank()
                                         FilterChip(
                                             selected = selected,
                                             onClick = {
@@ -418,9 +447,19 @@ fun UniverseScreen(
                                                     shotPrompt = if (shotPrompt.isBlank()) "@${ent.handle} " else "$shotPrompt @${ent.handle}"
                                                 }
                                             },
-                                            label = { Text("@${ent.handle}") }
+                                            label = { Text(if (hasVisualRef) "🎨 @${ent.handle}" else "@${ent.handle}") }
                                         )
                                     }
+                                }
+                                val selectedHaveRefs = entities.any {
+                                    it.id in selectedEntityIds && (!it.primaryImageAssetId.isNullOrBlank() || !it.refSheetAssetId.isNullOrBlank())
+                                }
+                                if (selectedEntityIds.isNotEmpty() && !selectedHaveRefs) {
+                                    Text(
+                                        "Using text Visual Bible traits (no entity portraits yet — render a 🎨 Portrait on Entities anytime to lock image consistency).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = AmberActive
+                                    )
                                 }
                                 OutlinedTextField(
                                     value = shotTitle,
@@ -511,6 +550,48 @@ fun UniverseScreen(
                                         Spacer(Modifier.size(6.dp))
                                         Text("Open in Local Forge Studio (Compress / Trim)")
                                     }
+                                } else {
+                                    val shotJob = remoteJobs.firstOrNull { it.shotId == shot.id }
+                                    val shotEntityIds = remember(shot.id, shot.groundedEntityIdsJson) {
+                                        runCatching { bibleJson.decodeFromString<List<String>>(shot.groundedEntityIdsJson) }.getOrDefault(emptyList())
+                                    }
+                                    if (shotJob != null && shotJob.isActive) {
+                                        Text(
+                                            "⏳ ${shotJob.stageMessage.ifBlank { "Forging on RTX 5070 Ti…" }} (${shotJob.progress}%)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = EmberFlame
+                                        )
+                                        LinearProgressIndicator(
+                                            progress = { (shotJob.progress.coerceIn(0, 100) / 100f) },
+                                            modifier = Modifier.fillMaxWidth(),
+                                            color = EmberFlame
+                                        )
+                                    } else {
+                                        if (!shotJob?.error.isNullOrBlank()) {
+                                            Text(
+                                                "Last render failed: ${shotJob?.error}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CoralError
+                                            )
+                                        }
+                                        Button(
+                                            onClick = {
+                                                onRenderExistingShot(
+                                                    shot.projectId,
+                                                    shot.id,
+                                                    shot.prompt,
+                                                    shotEntityIds,
+                                                    shotAspect,
+                                                    allowCloudFallback
+                                                )
+                                            },
+                                            enabled = !isBusy,
+                                            colors = ButtonDefaults.buttonColors(containerColor = ArcRelayCyan, contentColor = ObsidianBg),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text("⚒️ Render Shot on RTX 5070 Ti")
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -579,7 +660,23 @@ fun UniverseScreen(
                                     HorizontalDivider(color = SlateOutline)
                                     Text("📐 ${plan.title} (${plan.status})", style = MaterialTheme.typography.titleSmall, color = TaskConvertViolet, fontWeight = FontWeight.Bold)
                                     plan.steps.forEach { st ->
-                                        Text("• [${st.status}] ${st.label}", style = MaterialTheme.typography.bodySmall, color = SecundaSilver)
+                                        Text(
+                                            "• [${st.status}] ${st.label}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = when (st.status) {
+                                                "completed" -> EmeraldSuccess
+                                                "failed" -> CoralError
+                                                "running" -> AmberActive
+                                                else -> SecundaSilver
+                                            }
+                                        )
+                                        if (!st.error.isNullOrBlank()) {
+                                            Text(
+                                                "   ↳ ${st.error}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = CoralError
+                                            )
+                                        }
                                     }
                                     val tid = copilotThread?.id
                                     if (!tid.isNullOrBlank() && plan.status != "completed") {
@@ -990,7 +1087,8 @@ private fun EntityCard(
     authBearerToken: String?,
     thumbUrl: String?,
     onClick: () -> Unit,
-    onView3d: () -> Unit
+    onView3d: () -> Unit,
+    onQuickPortrait: (() -> Unit)? = null
 ) {
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1039,6 +1137,13 @@ private fun EntityCard(
                 IconButton(onClick = onView3d) {
                     Icon(Icons.Rounded.ViewInAr, contentDescription = "View 3D Model", tint = ArcRelayCyan)
                 }
+            } else if (onQuickPortrait != null) {
+                OutlinedButton(
+                    onClick = onQuickPortrait,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("🎨 Portrait", style = MaterialTheme.typography.labelSmall)
+                }
             }
         }
     }
@@ -1061,6 +1166,9 @@ private fun RemoteJobCard(job: RemoteForgeJobEntity, onCancel: () -> Unit) {
             }
             if (job.stageMessage.isNotBlank()) {
                 Text(job.stageMessage, style = MaterialTheme.typography.bodySmall, color = SecundaSilver)
+            }
+            if (!job.error.isNullOrBlank()) {
+                Text(job.error, style = MaterialTheme.typography.labelSmall, color = CoralError)
             }
             if (job.isActive) {
                 LinearProgressIndicator(progress = { (job.progress.coerceIn(0, 100) / 100f) }, modifier = Modifier.fillMaxWidth(), color = EmberFlame)

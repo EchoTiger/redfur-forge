@@ -803,9 +803,31 @@ class ForgeViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 universeRepo.submitComposedShot(projectId, title, prompt, groundedIds, aspect, allowCloud)
                     .onSuccess { job ->
-                        showBanner(if (job.status == "queued_for_wake") "Shot queued for RTX wake!" else "Forging grounded shot on RTX 5070 Ti!")
+                        showBanner(if (job.status == "queued_for_wake") "Shot queued for RTX wake!" else "Forging shot on RTX 5070 Ti!")
                     }
                     .onFailure { err -> showBanner("Compose failed: ${err.message}") }
+            } finally {
+                _isUniverseBusy.value = false
+            }
+        }
+    }
+
+    fun renderExistingUniverseShot(
+        projectId: String,
+        shotId: String,
+        prompt: String,
+        groundedIds: List<String>,
+        aspect: String,
+        allowCloud: Boolean
+    ) {
+        viewModelScope.launch {
+            _isUniverseBusy.value = true
+            try {
+                universeRepo.renderExistingShot(projectId, shotId, prompt, groundedIds, aspect, allowCloud)
+                    .onSuccess { job ->
+                        showBanner(if (job.status == "queued_for_wake") "Shot queued for RTX wake!" else "Rendering shot on RTX 5070 Ti!")
+                    }
+                    .onFailure { err -> showBanner("Render failed: ${err.message}") }
             } finally {
                 _isUniverseBusy.value = false
             }

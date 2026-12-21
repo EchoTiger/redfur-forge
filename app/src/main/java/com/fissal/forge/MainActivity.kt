@@ -604,6 +604,7 @@ class MainActivity : ComponentActivity() {
                                             onSaveEntity = viewModel::saveUniverseEntity,
                                             onEntityRender = viewModel::submitEntityRender,
                                             onComposeShot = viewModel::composeUniverseShot,
+                                            onRenderExistingShot = viewModel::renderExistingUniverseShot,
                                             onPolishPrompt = viewModel::polishUniversePrompt,
                                             onDismissPolish = viewModel::dismissPolishPreview,
                                             onSendDirectorMessage = viewModel::sendDirectorMessage,

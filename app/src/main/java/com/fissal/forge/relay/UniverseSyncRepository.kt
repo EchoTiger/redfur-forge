@@ -220,6 +220,31 @@ class UniverseSyncRepository(
         }
     }
 
+    suspend fun renderExistingShot(
+        projectId: String,
+        shotId: String,
+        prompt: String,
+        groundedEntityIds: List<String>,
+        aspectRatio: String,
+        allowCloudFallback: Boolean
+    ): Result<RemoteForgeJobEntity> {
+        val payload = buildJsonObject {
+            put("project_id", projectId)
+            put("shot_id", shotId)
+            put("modality", if (groundedEntityIds.isNotEmpty()) "compose" else "image")
+            put("prompt", prompt.trim())
+            put("grounded_entity_ids", buildJsonArray { groundedEntityIds.forEach { add(JsonPrimitive(it)) } })
+            put("aspect_ratio", aspectRatio)
+            put("queue_for_wake", true)
+            put("allow_cloud_fallback", allowCloudFallback)
+        }
+        return api.submitRender(payload).map { dto ->
+            val cached = dto.toCache()
+            dao.upsertRemoteJob(cached)
+            cached
+        }
+    }
+
     suspend fun sendLocalFileToProject(
         localFile: File,
         projectId: String?,
