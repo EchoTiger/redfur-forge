@@ -1,6 +1,12 @@
-# Redfur Forge (`com.fissal.forge`) — v2.1.2
+# Redfur Forge (`com.fissal.forge`) — v3.0.0
 
-Native Android Kotlin + Jetpack Compose sovereign media utility wrapping **yt-dlp**, **FFmpeg / FFprobe**, **aria2c**, and **LibRaw** (`AndroidLibRaw`) with dual-engine **Arc-Relay** intake and **Molten Forge** local transformation.
+Native Android Kotlin + Jetpack Compose sovereign media utility wrapping **yt-dlp**, **FFmpeg / FFprobe**, **aria2c**, and **LibRaw** (`AndroidLibRaw`) with dual-engine **Arc-Relay** intake, **Molten Forge** local transformation, and an opt-in **Fissal Forge Relay Universe Studio**.
+
+## What's New in v3.0.0
+- **Opt-In Fissal Forge Relay Universe Studio**: Adds native Compose `UniverseScreen` with entity portraits/shots, auto-polling active RTX renders, visible job/plan error states, and 1-tap portrait/shot render actions while keeping offline `yt-dlp`/`FFmpeg`/`aria2c`/`LibRaw` workflows 100% standalone.
+- **Fissal Co-Pilot & Room v4 Offline Sync**: Integrates `/api/v1/forge/copilot/*` threads and plans with `ForgeDatabase` Room v4 (`UniverseDao` + `UniverseEntities`) for offline Universe caching and reverse `To Universe` handoff from `QueueScreen`.
+- **1-Tap Browser Pairing (`redfurforge://pair`)**: Supports deep-link pairing onboarding into the isolated `RelayAuthVault` (Android Keystore `AES/GCM/NoPadding`, hardened pairing/WebView rules, backup exclusions, and network security config).
+- **Streaming Binary Uploads (`/api/v1/forge/assets/upload-stream`)**: Replaces inflated base64 mobile uploads with chunked octet-stream uploads (up to 60 MB client-side) paired with `FissalForgeApiClient` and updated `FissalForgeRelayTest` coverage.
 
 ## What's New in v2.1
 - **Workshop Home & Global Engine Dock**: Two-button Forge landing view (`Download Media` and `Forge Studio`, plus `Sample Frame Lab`) paired with a sticky viewport `WorkflowViewportDock` showing active engine status, worker slots, and queue state across screens.
